@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -209,12 +209,18 @@ pub fn send_text(wxid: &str, content: &str) -> Result<SendTicket> {
 
 /// 发送本地图片。只接受本机文件；网络图片/base64 请调用方先保存成本地文件。
 ///
-/// `path` 会规范化为绝对 Windows 路径：`/`、`\`、重复分隔符、`.`、`..`
-/// 都会被处理，最终使用 `C:\...` 形式，避免微信进程按自己的当前目录解析。
+/// 路径原样交给微信，库不做解析或规范化；只检查路径是否存在。
+/// 调用方负责传入微信可访问的路径，建议使用绝对 Windows 路径。
 pub fn send_image<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
     validate_wxid(wxid)?;
-    let normalized = normalize_image_path(path.as_ref())?;
-    let path = normalized
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err("图片路径不能为空".to_string());
+    }
+    if !path.exists() {
+        return Err(format!("图片不存在: {}", path.display()));
+    }
+    let path = path
         .to_str()
         .ok_or_else(|| "图片路径不是有效 UTF-8".to_string())?;
     if path.len() > 32 * 1024 {
@@ -269,40 +275,6 @@ where
         id,
         receiver: ack_rx,
     })
-}
-
-fn normalize_image_path(input: &Path) -> Result<PathBuf> {
-    if input.as_os_str().is_empty() {
-        return Err("图片路径不能为空".to_string());
-    }
-    let normalized = normalize_path_lexical(input)?;
-    let metadata = fs::metadata(&normalized)
-        .map_err(|error| format!("图片不存在或不可访问: {}: {error}", normalized.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("图片路径不是文件: {}", normalized.display()));
-    }
-    Ok(normalized)
-}
-
-fn normalize_path_lexical(input: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(input)
-        .map_err(|error| format!("规范化图片路径失败: {error}"))?;
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    if !normalized.is_absolute() {
-        return Err(format!("图片路径不是绝对路径: {}", normalized.display()));
-    }
-    Ok(normalized)
 }
 
 /// 注册消息监听。每个监听有独立线程和有界队列，慢监听不会阻塞其他监听。
@@ -730,26 +702,3 @@ fn inject_dll(pid: u32, dll_path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_mixed_windows_path() {
-        let path = normalize_path_lexical(Path::new(r"C:/Users//foo/../bar/./1.png")).unwrap();
-        assert_eq!(path, PathBuf::from(r"C:\Users\bar\1.png"));
-    }
-
-    #[test]
-    fn normalizes_relative_path() {
-        let path = normalize_path_lexical(Path::new(r"foo//bar/./1.png")).unwrap();
-        assert!(path.is_absolute());
-        assert!(path.to_string_lossy().ends_with(r"foo\bar\1.png"));
-    }
-
-    #[test]
-    fn normalizes_unc_path() {
-        let path = normalize_path_lexical(Path::new(r"//server//share//a.png")).unwrap();
-        assert_eq!(path, PathBuf::from(r"\\server\share\a.png"));
-    }
-}

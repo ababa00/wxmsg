@@ -26,13 +26,13 @@ wxmsg::unload()?;
 图片只支持**本地文件**：
 
 ```rust
-let ticket = wxmsg::send_image("filehelper", "C:/Users/me/Desktop/1.png")?;
+let ticket = wxmsg::send_image("filehelper", r"C:\Users\me\Desktop\1.png")?;
 ticket.wait()?;
 ```
 
-`send_image` 会用 `std::path::absolute` + `Path::components()` 把路径规范成
-绝对 Windows 路径（`/`、`\`、`//`、`.`、`..` 都处理），最终以
-`C:\...` 形式交给微信。网络图片/base64 请调用方自己下载或解码成本地文件后再发。
+路径原样交给微信，库不解析、不规范化，只检查路径是否存在。调用方负责传入
+微信可访问的本地路径，建议使用绝对 Windows 路径。网络图片/base64 请调用方
+自己下载或解码成本地文件后再发。
 
 ## 运行
 

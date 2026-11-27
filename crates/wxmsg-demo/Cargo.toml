@@ -1,0 +1,15 @@
+[package]
+name = "wxmsg-demo"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "wxmsg-demo"
+path = "src/main.rs"
+
+[[bin]]
+name = "wxmsg-listen"
+path = "src/bin/listen.rs"
+
+[dependencies]
+wxmsg = { path = "../wxmsg" }

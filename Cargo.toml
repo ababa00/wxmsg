@@ -5,6 +5,7 @@ members = [
     "crates/wxmsg-hook",
     "crates/wxmsg-proto",
     "crates/wxmsg-demo",
+    "crates/wxmsg-http",
 ]
 
 [workspace.package]

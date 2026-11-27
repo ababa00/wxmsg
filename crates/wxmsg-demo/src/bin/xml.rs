@@ -6,7 +6,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let wxid = std::env::args().nth(2).unwrap_or_else(|| "filehelper".to_string());
+    let wxid = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "filehelper".to_string());
     let xml = match std::fs::read_to_string(&xml_path) {
         Ok(xml) => xml,
         Err(error) => {

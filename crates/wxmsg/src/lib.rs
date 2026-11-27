@@ -2,7 +2,12 @@
 //!
 //! ```no_run
 //! wxmsg::inject()?;
-//! wxmsg::on_msg(|message| println!("{}: {}", message.from, message.content))?;
+//! let subscription = wxmsg::on_msg()?;
+//! std::thread::spawn(move || {
+//!     while let Ok(message) = subscription.recv() {
+//!         println!("{}: {}", message.from, message.content);
+//!     }
+//! });
 //! let ticket = wxmsg::send_text("filehelper", "hello")?;
 //! ticket.wait()?; // 不调用就是 fire-and-forget
 //! wxmsg::unload()?;
@@ -18,7 +23,9 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{
+    self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,9 +48,9 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, OpenProcess, WaitForSingleObject, LPTHREAD_START_ROUTINE,
-    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    CreateRemoteThread, GetExitCodeThread, OpenProcess, WaitForSingleObject,
+    LPTHREAD_START_ROUTINE, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
 use wxmsg_proto as proto;
@@ -111,9 +118,7 @@ const PIPE_BUFFER: u32 = 64 * 1024;
 
 /// 注入 Hook DLL，等待 READY 后返回。
 pub fn inject() -> Result<()> {
-    let mut session = SESSION
-        .lock()
-        .map_err(|_| "session 锁异常".to_string())?;
+    let mut session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
     if session.is_some() {
         return Err("已经注入；请先调用 unload()".to_string());
     }
@@ -128,12 +133,10 @@ pub fn inject() -> Result<()> {
         .as_nanos();
     let token = format!("{pid:x}_{stamp:x}");
     let temp_dir = std::env::temp_dir().join(format!("wxmsg_{token}"));
-    fs::create_dir_all(&temp_dir)
-        .map_err(|error| format!("创建临时目录失败: {error}"))?;
+    fs::create_dir_all(&temp_dir).map_err(|error| format!("创建临时目录失败: {error}"))?;
 
     let dll_path = temp_dir.join(format!("wxmsg_hook_{token}.dll"));
-    fs::copy(&hook_dll, &dll_path)
-        .map_err(|error| format!("复制 hook DLL 失败: {error}"))?;
+    fs::copy(&hook_dll, &dll_path).map_err(|error| format!("复制 hook DLL 失败: {error}"))?;
 
     let send_name = format!(r"\\.\pipe\wxmsg_{token}_send");
     let recv_name = format!(r"\\.\pipe\wxmsg_{token}_recv");
@@ -143,8 +146,7 @@ pub fn inject() -> Result<()> {
     let (send_tx, send_rx) = mpsc::channel::<Vec<u8>>();
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
     let (stopped_tx, stopped_rx) = mpsc::channel::<()>();
-    let pending: Arc<Mutex<HashMap<u64, Sender<Ack>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: Arc<Mutex<HashMap<u64, Sender<Ack>>>> = Arc::new(Mutex::new(HashMap::new()));
 
     {
         let server = send_server as usize;
@@ -262,7 +264,7 @@ pub fn send_xml(wxid: &str, xml: &str) -> Result<SendTicket> {
 /// 引用回复文本。`self_wxid` 填当前登录微信 wxid，`to_wxid` 是聊天对象/群 id。
 ///
 /// 引用信息取自监听到的 `Message`：msg_id、from、content。
-pub fn reply_text(
+pub fn send_refer_text(
     message: &Message,
     self_wxid: &str,
     to_wxid: &str,
@@ -329,9 +331,7 @@ fn enqueue<F>(build_frame: F) -> Result<SendTicket>
 where
     F: FnOnce(u64) -> Vec<u8>,
 {
-    let session = SESSION
-        .lock()
-        .map_err(|_| "session 锁异常".to_string())?;
+    let session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
     let session = session
         .as_ref()
         .ok_or_else(|| "尚未注入；请先调用 inject()".to_string())?;
@@ -358,14 +358,41 @@ where
     })
 }
 
-/// 注册消息监听。每个监听有独立线程和有界队列，慢监听不会阻塞其他监听。
-pub fn on_msg<F>(callback: F) -> Result<ListenerId>
-where
-    F: Fn(Message) + Send + 'static,
-{
-    let session = SESSION
-        .lock()
-        .map_err(|_| "session 锁异常".to_string())?;
+/// 消息订阅。持有独立的接收端，不创建消费线程，由调用方自行 `recv`。
+pub struct Subscription {
+    id: ListenerId,
+    receiver: Receiver<Message>,
+}
+
+impl Subscription {
+    pub fn id(&self) -> ListenerId {
+        self.id
+    }
+
+    /// 阻塞等待下一条消息，监听被移除或 `unload()` 后返回错误。
+    pub fn recv(&self) -> std::result::Result<Message, RecvError> {
+        self.receiver.recv()
+    }
+
+    /// 最多等待 `timeout` 取一条消息。
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<Message, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    /// 非阻塞取一条消息。
+    pub fn try_recv(&self) -> std::result::Result<Message, TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+/// 注册消息订阅，返回独立接收端；不创建任何线程。
+///
+/// 每个订阅有独立的有界队列（容量 `LISTENER_QUEUE`），慢订阅只影响自己。
+pub fn on_msg() -> Result<Subscription> {
+    let session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
     if session.is_none() {
         return Err("尚未注入；请先调用 inject()".to_string());
     }
@@ -376,15 +403,7 @@ where
         .lock()
         .map_err(|_| "listener 锁异常".to_string())?;
     listeners.push(ListenerEntry { id, sender });
-
-    std::thread::spawn(move || {
-        while let Ok(message) = receiver.recv() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(message)
-            }));
-        }
-    });
-    Ok(id)
+    Ok(Subscription { id, receiver })
 }
 
 /// 取消一个监听；不调用也可以，`unload()` 会清空全部监听。
@@ -396,9 +415,7 @@ pub fn off_msg(id: ListenerId) {
 
 /// 等待 pending ACK，发送 STOP，等待 DLL 恢复 Hook 并卸载。
 pub fn unload() -> Result<()> {
-    let mut session = SESSION
-        .lock()
-        .map_err(|_| "session 锁异常".to_string())?;
+    let mut session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
     let current = session
         .as_ref()
         .ok_or_else(|| "尚未注入；请先调用 inject()".to_string())?;
@@ -669,8 +686,7 @@ fn find_weixin_pid() -> Option<(u32, usize)> {
                         let mut counters = PROCESS_MEMORY_COUNTERS::default();
                         counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
                         if K32GetProcessMemoryInfo(process, &mut counters, counters.cb) != 0
-                            && counters.WorkingSetSize
-                                > best.map(|(_, size)| size).unwrap_or(0)
+                            && counters.WorkingSetSize > best.map(|(_, size)| size).unwrap_or(0)
                         {
                             best = Some((entry.th32ProcessID, counters.WorkingSetSize));
                         }
@@ -782,4 +798,3 @@ fn inject_dll(pid: u32, dll_path: &Path) -> Result<()> {
         Ok(())
     }
 }
-

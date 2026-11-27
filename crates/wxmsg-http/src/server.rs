@@ -1,0 +1,716 @@
+//! HTTP 路由、全局状态与 wxmsg 调用封装。
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::callback::CallbackQueue;
+
+/// 请求体上限：8MB。
+pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// HTTP 并发请求上限。
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// 服务全局状态。
+pub(crate) struct AppState {
+    started: Instant,
+    injected: AtomicBool,
+    listener_id: AtomicU64,
+    next_seq: Arc<AtomicU64>,
+    token: Option<String>,
+    callback_queue: Option<Arc<CallbackQueue>>,
+    connection_limit: Arc<tokio::sync::Semaphore>,
+    inject_lock: Mutex<()>,
+}
+
+/// 回调消息体。字段顺序与 README 示例保持一致。
+#[derive(Debug, Serialize)]
+struct MessagePayload {
+    seq: u64,
+    msg_type: i32,
+    timestamp: u64,
+    msg_id: u64,
+    from: String,
+    content: String,
+}
+
+/// 带 HTTP 状态码的业务错误。
+pub(crate) struct ApiError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl ApiError {
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: 500,
+            message: message.into(),
+        }
+    }
+}
+
+impl AppState {
+    pub(crate) fn new(token: Option<String>, callback_url: Option<String>) -> Self {
+        let callback_queue = match callback_url {
+            Some(url) if url.starts_with("http://") => Some(crate::callback::start_worker(url)),
+            Some(url) => {
+                eprintln!("[wxmsg-http] 消息回调只支持 http://，已跳过: {url}");
+                None
+            }
+            None => None,
+        };
+        Self {
+            started: Instant::now(),
+            injected: AtomicBool::new(false),
+            listener_id: AtomicU64::new(0),
+            next_seq: Arc::new(AtomicU64::new(1)),
+            token,
+            callback_queue,
+            connection_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            inject_lock: Mutex::new(()),
+        }
+    }
+
+    /// 注入并注册消息订阅。重复注入返回 409。
+    pub(crate) fn inject(&self) -> Result<(), ApiError> {
+        let _guard = self
+            .inject_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.injected.load(Ordering::SeqCst) {
+            return Err(ApiError::conflict("已经注入；请先调用 /unload"));
+        }
+
+        match wxmsg::inject() {
+            Ok(()) => match wxmsg::on_msg() {
+                Ok(subscription) => {
+                    let id = subscription.id();
+                    self.start_message_pump(subscription);
+                    self.listener_id.store(id, Ordering::SeqCst);
+                    self.injected.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = wxmsg::unload();
+                    Err(ApiError::internal(format!("注册消息监听失败: {error}")))
+                }
+            },
+            Err(error) if error.contains("已经注入") => Err(ApiError::conflict(error)),
+            Err(error) => Err(ApiError::internal(error)),
+        }
+    }
+
+    /// 唯一的消息消费线程：只做回调队列投递，不做网络 I/O。
+    fn start_message_pump(&self, subscription: wxmsg::Subscription) {
+        let callback_queue = self.callback_queue.clone();
+        let next_seq = self.next_seq.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = subscription.recv() {
+                let Some(callback) = &callback_queue else {
+                    continue;
+                };
+                let payload = MessagePayload {
+                    seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                    msg_type: message.msg_type,
+                    timestamp: message.timestamp,
+                    msg_id: message.msg_id,
+                    from: message.from,
+                    content: message.content,
+                };
+                match serde_json::to_vec(&payload) {
+                    Ok(body) => callback.push(body),
+                    Err(error) => {
+                        eprintln!("[wxmsg-http] 回调消息序列化失败: {error}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// 卸载 Hook；未注入时返回 409。
+    pub(crate) fn unload(&self) -> Result<(), ApiError> {
+        let _guard = self
+            .inject_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.injected.load(Ordering::SeqCst) {
+            return Err(ApiError::conflict("尚未注入；请先调用 /inject"));
+        }
+
+        match wxmsg::unload() {
+            Ok(()) => {
+                self.injected.store(false, Ordering::SeqCst);
+                self.listener_id.store(0, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) if error.contains("尚未注入") => {
+                self.injected.store(false, Ordering::SeqCst);
+                self.listener_id.store(0, Ordering::SeqCst);
+                Err(ApiError::conflict(error))
+            }
+            Err(error) => Err(ApiError::internal(error)),
+        }
+    }
+
+    fn is_injected(&self) -> bool {
+        self.injected.load(Ordering::SeqCst)
+    }
+
+    fn is_listening(&self) -> bool {
+        self.is_injected() && self.listener_id.load(Ordering::SeqCst) != 0
+    }
+
+    fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}
+
+/// 构造 axum 路由。
+pub(crate) fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/inject", post(inject))
+        .route("/unload", post(unload))
+        .route("/send_text", post(send_text))
+        .route("/send_image", post(send_image))
+        .route("/send_video", post(send_video))
+        .route("/send_xml", post(send_xml))
+        .route("/send_refer_text", post(send_refer_text))
+        .route("/status", get(status))
+        .fallback(fallback)
+        .method_not_allowed_fallback(fallback)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .with_state(state)
+}
+
+/// CORS、鉴权和并发限制中间件。
+async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let mut response = if request.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else if !is_authorized(&state, &request) {
+        error_response(401, "未授权：缺少或无效的 token")
+    } else if content_length_too_large(&request) {
+        error_response(400, format!("请求体超过 {} 字节限制", MAX_BODY_BYTES))
+    } else {
+        match state.connection_limit.clone().try_acquire_owned() {
+            Ok(_permit) => next.run(request).await,
+            Err(_) => error_response(503, "服务繁忙：并发请求数已达 64 上限"),
+        }
+    };
+    apply_common_headers(&mut response);
+    response
+}
+
+fn apply_common_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, Authorization"),
+    );
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+}
+
+fn is_authorized(state: &AppState, request: &Request) -> bool {
+    let Some(expected) = state.token.as_deref() else {
+        return true;
+    };
+    if let Some(value) = request.headers().get(header::AUTHORIZATION) {
+        if let Ok(value) = value.to_str() {
+            if let Some((scheme, credentials)) = value.split_once(' ') {
+                if scheme.eq_ignore_ascii_case("bearer") && credentials.trim() == expected {
+                    return true;
+                }
+            }
+        }
+    }
+    query_token(request.uri()).as_deref() == Some(expected)
+}
+
+fn query_token(uri: &Uri) -> Option<String> {
+    let query = uri.query()?;
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned())
+}
+
+fn content_length_too_large(request: &Request) -> bool {
+    request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > MAX_BODY_BYTES)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    ok_response(json!({
+        "service": "wxmsg-http",
+        "version": env!("CARGO_PKG_VERSION"),
+        "injected": state.is_injected(),
+        "uptime_secs": state.uptime_secs(),
+    }))
+}
+
+async fn status(State(state): State<Arc<AppState>>) -> Response {
+    ok_response(json!({
+        "injected": state.is_injected(),
+        "listener": state.is_listening(),
+        "queued": state
+            .callback_queue
+            .as_ref()
+            .map(|queue| queue.len())
+            .unwrap_or(0),
+        "uptime_secs": state.uptime_secs(),
+    }))
+}
+
+async fn inject(State(state): State<Arc<AppState>>) -> Response {
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || state.inject()).await {
+        Ok(Ok(())) => ok_response(Value::Null),
+        Ok(Err(error)) => error_response(error.status, error.message),
+        Err(error) => error_response(500, format!("注入任务失败: {error}")),
+    }
+}
+
+async fn unload(State(state): State<Arc<AppState>>) -> Response {
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || state.unload()).await {
+        Ok(Ok(())) => ok_response(Value::Null),
+        Ok(Err(error)) => error_response(error.status, error.message),
+        Err(error) => error_response(500, format!("卸载任务失败: {error}")),
+    }
+}
+
+fn ok_response(data: Value) -> Response {
+    Json(json!({"ok": true, "data": data})).into_response()
+}
+
+fn error_response(status: u16, message: impl Into<String>) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(json!({"ok": false, "error": message.into()}))).into_response()
+}
+
+fn parse_json<T: DeserializeOwned>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    match payload {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) => Err(error_response(400, format!("请求 JSON 无效: {rejection}"))),
+    }
+}
+
+fn require_non_empty(value: &str, name: &str) -> Result<(), Response> {
+    if value.trim().is_empty() {
+        Err(error_response(400, format!("{name} 不能为空")))
+    } else {
+        Ok(())
+    }
+}
+
+fn wxmsg_error(error: String) -> Response {
+    if error.contains("尚未注入") || error.contains("已经注入") {
+        error_response(409, error)
+    } else if error.contains("不存在")
+        || error.contains("不能为空")
+        || error.contains("过长")
+        || error.contains("路径")
+        || error.contains("wxid")
+        || error.contains("xml")
+    {
+        error_response(400, error)
+    } else {
+        error_response(500, error)
+    }
+}
+
+fn finish_ticket(ticket: wxmsg::SendTicket, wait: bool) -> Response {
+    let id = ticket.id();
+    if !wait {
+        return ok_response(json!({"id": id}));
+    }
+    match ticket.wait() {
+        Ok(status0) => ok_response(json!({"id": id, "status0": status0})),
+        Err(error) => error_response(500, error),
+    }
+}
+
+fn spawn_error(error: tokio::task::JoinError) -> Response {
+    error_response(500, format!("发送任务失败: {error}"))
+}
+
+#[derive(Debug, Deserialize)]
+struct SendTextBody {
+    wxid: String,
+    content: String,
+    #[serde(default = "default_wait")]
+    wait: bool,
+}
+
+async fn send_text(payload: Result<Json<SendTextBody>, JsonRejection>) -> Response {
+    let body = match parse_json(payload) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_non_empty(&body.wxid, "wxid") {
+        return response;
+    }
+    match tokio::task::spawn_blocking(move || match wxmsg::send_text(&body.wxid, &body.content) {
+        Ok(ticket) => finish_ticket(ticket, body.wait),
+        Err(error) => wxmsg_error(error),
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => spawn_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendFileBody {
+    wxid: String,
+    path: String,
+    #[serde(default = "default_wait")]
+    wait: bool,
+}
+
+async fn send_image(payload: Result<Json<SendFileBody>, JsonRejection>) -> Response {
+    let body = match parse_json(payload) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_non_empty(&body.wxid, "wxid") {
+        return response;
+    }
+    if let Err(response) = require_non_empty(&body.path, "path") {
+        return response;
+    }
+    match tokio::task::spawn_blocking(move || match wxmsg::send_image(&body.wxid, &body.path) {
+        Ok(ticket) => finish_ticket(ticket, body.wait),
+        Err(error) => wxmsg_error(error),
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => spawn_error(error),
+    }
+}
+
+async fn send_video(payload: Result<Json<SendFileBody>, JsonRejection>) -> Response {
+    let body = match parse_json(payload) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_non_empty(&body.wxid, "wxid") {
+        return response;
+    }
+    if let Err(response) = require_non_empty(&body.path, "path") {
+        return response;
+    }
+    match tokio::task::spawn_blocking(move || match wxmsg::send_video(&body.wxid, &body.path) {
+        Ok(ticket) => finish_ticket(ticket, body.wait),
+        Err(error) => wxmsg_error(error),
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => spawn_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendXmlBody {
+    wxid: String,
+    xml: String,
+    #[serde(default = "default_wait")]
+    wait: bool,
+}
+
+async fn send_xml(payload: Result<Json<SendXmlBody>, JsonRejection>) -> Response {
+    let body = match parse_json(payload) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_non_empty(&body.wxid, "wxid") {
+        return response;
+    }
+    if let Err(response) = require_non_empty(&body.xml, "xml") {
+        return response;
+    }
+    match tokio::task::spawn_blocking(move || match wxmsg::send_xml(&body.wxid, &body.xml) {
+        Ok(ticket) => finish_ticket(ticket, body.wait),
+        Err(error) => wxmsg_error(error),
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => spawn_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReferMessageBody {
+    msg_type: i32,
+    timestamp: u64,
+    msg_id: u64,
+    from: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendReferTextBody {
+    message: ReferMessageBody,
+    self_wxid: String,
+    to_wxid: String,
+    text: String,
+    #[serde(default = "default_wait")]
+    wait: bool,
+}
+
+async fn send_refer_text(payload: Result<Json<SendReferTextBody>, JsonRejection>) -> Response {
+    let body = match parse_json(payload) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_non_empty(&body.self_wxid, "self_wxid") {
+        return response;
+    }
+    if let Err(response) = require_non_empty(&body.to_wxid, "to_wxid") {
+        return response;
+    }
+    if let Err(response) = require_non_empty(&body.text, "text") {
+        return response;
+    }
+    match tokio::task::spawn_blocking(move || {
+        let message = wxmsg::Message {
+            msg_type: body.message.msg_type,
+            timestamp: body.message.timestamp,
+            msg_id: body.message.msg_id,
+            from: body.message.from,
+            content: body.message.content,
+        };
+        match wxmsg::send_refer_text(&message, &body.self_wxid, &body.to_wxid, &body.text) {
+            Ok(ticket) => finish_ticket(ticket, body.wait),
+            Err(error) => wxmsg_error(error),
+        }
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => spawn_error(error),
+    }
+}
+
+fn default_wait() -> bool {
+    true
+}
+
+async fn fallback(request: Request) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    error_response(404, format!("路由不存在: {method} {uri}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    fn test_app(token: Option<&str>) -> Router {
+        build_router(Arc::new(AppState::new(token.map(str::to_string), None)))
+    }
+
+    async fn body_json(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .expect("响应体应可读取");
+        serde_json::from_slice(&bytes).expect("响应应是 JSON")
+    }
+
+    #[tokio::test]
+    async fn health_returns_service_info() {
+        let response = test_app(None)
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = body_json(response).await;
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["data"]["service"], "wxmsg-http");
+        assert_eq!(value["data"]["injected"], false);
+    }
+
+    #[tokio::test]
+    async fn status_reports_flags() {
+        let response = test_app(None)
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = body_json(response).await;
+        assert_eq!(value["data"]["listener"], false);
+        assert_eq!(value["data"]["queued"], 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_route_returns_404_json() {
+        let response = test_app(None)
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let value = body_json(response).await;
+        assert_eq!(value["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn options_is_cors_preflight_without_token() {
+        let response = test_app(Some("secret"))
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/send_text")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("*"))
+        );
+    }
+
+    #[tokio::test]
+    async fn token_can_come_from_header_or_query() {
+        let app = test_app(Some("secret"));
+        let no_auth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let with_header = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(with_header.status(), StatusCode::OK);
+
+        let with_query = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health?token=secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(with_query.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn send_text_wait_defaults_to_true() {
+        let body: SendTextBody = serde_json::from_str(r#"{"wxid":"filehelper","content":"hello"}"#)
+            .expect("JSON 应解析成功");
+        assert!(body.wait);
+        let body: SendTextBody =
+            serde_json::from_str(r#"{"wxid":"filehelper","content":"hello","wait":false}"#)
+                .expect("JSON 应解析成功");
+        assert!(!body.wait);
+    }
+
+    #[test]
+    fn refer_text_body_parses_nested_message() {
+        let body: SendReferTextBody = serde_json::from_str(
+            r#"{"message":{"msg_type":1,"timestamp":0,"msg_id":0,"from":"wxid_x","content":"hello"},"self_wxid":"wxid_me","to_wxid":"filehelper","text":"world","wait":true}"#,
+        )
+        .expect("JSON 应解析成功");
+        assert_eq!(body.message.from, "wxid_x");
+        assert_eq!(body.to_wxid, "filehelper");
+        assert!(body.wait);
+    }
+
+    #[test]
+    fn message_payload_shape_matches_callback_api() {
+        let message = MessagePayload {
+            seq: 1,
+            msg_type: 1,
+            timestamp: 0,
+            msg_id: 0,
+            from: "wxid_x".to_string(),
+            content: "hello".to_string(),
+        };
+        let value = serde_json::to_value(message).expect("应能序列化");
+        assert_eq!(
+            value,
+            json!({
+                "seq": 1,
+                "msg_type": 1,
+                "timestamp": 0,
+                "msg_id": 0,
+                "from": "wxid_x",
+                "content": "hello"
+            })
+        );
+    }
+}

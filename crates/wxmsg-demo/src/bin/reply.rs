@@ -1,7 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 fn main() {
     let self_wxid = match std::env::args().nth(1) {
@@ -11,47 +9,55 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let to_wxid = std::env::args().nth(2).unwrap_or_else(|| "filehelper".to_string());
-    let needle = std::env::args().nth(3).unwrap_or_else(|| "hello".to_string());
+    let to_wxid = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "filehelper".to_string());
+    let needle = std::env::args()
+        .nth(3)
+        .unwrap_or_else(|| "hello".to_string());
 
     if let Err(error) = wxmsg::inject() {
         eprintln!("inject 失败: {error}");
         std::process::exit(1);
     }
 
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let replied = Arc::new(AtomicBool::new(false));
+    let subscription = match wxmsg::on_msg() {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            eprintln!("on_msg 失败: {error}");
+            let _ = wxmsg::unload();
+            std::process::exit(1);
+        }
+    };
     let needle_lower = needle.to_lowercase();
-    let to_wxid_for_cb = to_wxid.clone();
-
-    if let Err(error) = wxmsg::on_msg(move |message| {
-        println!(
-            "收到: msg_id={} from={} content={}",
-            message.msg_id, message.from, message.content
-        );
-        if replied.load(Ordering::SeqCst) {
-            return;
-        }
-        if !message.content.to_lowercase().contains(&needle_lower) {
-            return;
-        }
-        replied.store(true, Ordering::SeqCst);
-        match wxmsg::reply_text(&message, &self_wxid, &to_wxid_for_cb, "world") {
-            Ok(ticket) => match ticket.wait() {
-                Ok(status0) => println!("引用回复 ACK: status0=0x{status0:02X}"),
-                Err(error) => eprintln!("引用回复失败: {error}"),
-            },
-            Err(error) => eprintln!("reply_text 失败: {error}"),
-        }
-        let _ = done_tx.send(());
-    }) {
-        eprintln!("on_msg 失败: {error}");
-        let _ = wxmsg::unload();
-        std::process::exit(1);
-    }
 
     println!("已监听，等待包含“{needle}”的消息，回复到 {to_wxid}");
-    let _ = done_rx.recv_timeout(Duration::from_secs(90));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match subscription.recv_timeout(remaining) {
+            Ok(message) => {
+                println!(
+                    "收到: msg_id={} from={} content={}",
+                    message.msg_id, message.from, message.content
+                );
+                if !message.content.to_lowercase().contains(&needle_lower) {
+                    continue;
+                }
+                match wxmsg::send_refer_text(&message, &self_wxid, &to_wxid, "world") {
+                    Ok(ticket) => match ticket.wait() {
+                        Ok(status0) => println!("引用回复 ACK: status0=0x{status0:02X}"),
+                        Err(error) => eprintln!("引用回复失败: {error}"),
+                    },
+                    Err(error) => eprintln!("send_refer_text 失败: {error}"),
+                }
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
 
     if let Err(error) = wxmsg::unload() {
         eprintln!("unload 失败: {error}");

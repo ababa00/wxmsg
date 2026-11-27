@@ -238,6 +238,70 @@ pub fn send_video<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
     })
 }
 
+/// 发送原始 appmsg XML。小程序卡片、网页卡片、文件等都由调用方构造对应 XML。
+///
+/// 注意：4.2.0.53 的 appmsg/引用回复不走 DoSend，当前底层发送入口尚未接通，
+/// 调用会返回 `status0=0x00`。
+pub fn send_xml(wxid: &str, xml: &str) -> Result<SendTicket> {
+    validate_wxid(wxid)?;
+    if xml.trim().is_empty() {
+        return Err("xml 不能为空".to_string());
+    }
+    if xml.len() > 1_000_000 {
+        return Err("xml 过长".to_string());
+    }
+    enqueue(move |id| {
+        proto::encode_send_xml(&proto::SendXmlMessage {
+            id,
+            wxid: wxid.as_bytes().to_vec(),
+            xml: xml.as_bytes().to_vec(),
+        })
+    })
+}
+
+/// 引用回复文本。`self_wxid` 填当前登录微信 wxid，`to_wxid` 是聊天对象/群 id。
+///
+/// 引用信息取自监听到的 `Message`：msg_id、from、content。
+pub fn reply_text(
+    message: &Message,
+    self_wxid: &str,
+    to_wxid: &str,
+    text: &str,
+) -> Result<SendTicket> {
+    validate_wxid(self_wxid)?;
+    validate_wxid(to_wxid)?;
+    if text.trim().is_empty() {
+        return Err("回复内容不能为空".to_string());
+    }
+    let fromusr = if to_wxid.ends_with("@chatroom") {
+        to_wxid
+    } else {
+        message.from.as_str()
+    };
+    let msgsource = "<msgsource><alnode><fr>1</fr></alnode></msgsource>";
+    let xml = format!(
+        "<msg><appmsg appid=\"\" sdkver=\"0\"><title>{}</title><des></des><action></action><type>57</type><showtype>0</showtype><soundtype>0</soundtype><mediatagname></mediatagname><messageext></messageext><messageaction></messageaction><content></content><contentattr>0</contentattr><url></url><lowurl></lowurl><dataurl></dataurl><lowdataurl></lowdataurl><songalbumurl></songalbumurl><songlyric></songlyric><template_id></template_id><appattach><totallen>0</totallen><attachid></attachid><emoticonmd5></emoticonmd5><fileext></fileext><aeskey></aeskey></appattach><extinfo></extinfo><sourceusername></sourceusername><sourcedisplayname></sourcedisplayname><thumburl></thumburl><md5></md5><statextstr></statextstr><refermsg><content>{}</content><createtime>{}</createtime><displayname></displayname><fromusr>{}</fromusr><svrid>{}</svrid><msgsource>{}</msgsource><type>1</type><chatusr>{}</chatusr></refermsg></appmsg><fromusername>{}</fromusername><appinfo><version>0</version><appname></appname><isforceupdate>0</isforceupdate></appinfo></msg>",
+        xml_escape(text),
+        xml_escape(&message.content),
+        message.timestamp,
+        xml_escape(fromusr),
+        message.msg_id,
+        xml_escape(msgsource),
+        xml_escape(&message.from),
+        xml_escape(self_wxid)
+    );
+    send_xml(to_wxid, &xml)
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn checked_local_path<'a>(path: &'a Path, kind: &str) -> Result<&'a str> {
     if path.as_os_str().is_empty() {
         return Err(format!("{kind}路径不能为空"));

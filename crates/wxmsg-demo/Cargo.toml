@@ -11,5 +11,9 @@ path = "src/main.rs"
 name = "wxmsg-listen"
 path = "src/bin/listen.rs"
 
+[[bin]]
+name = "wxmsg-image"
+path = "src/bin/image.rs"
+
 [dependencies]
 wxmsg = { path = "../wxmsg" }

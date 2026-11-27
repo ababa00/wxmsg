@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -193,13 +193,55 @@ pub fn inject() -> Result<()> {
 
 /// 入队一条文本消息。立即返回 ticket；不 wait 就是异步发送。
 pub fn send_text(wxid: &str, content: &str) -> Result<SendTicket> {
-    if wxid.is_empty() || wxid.contains(['\n', '\r']) {
-        return Err("wxid 不能为空或包含换行".to_string());
-    }
+    validate_wxid(wxid)?;
     if content.len() > 64 * 1024 {
         return Err("content 过长".to_string());
     }
 
+    enqueue(|id| {
+        proto::encode_send(&proto::SendMessage {
+            id,
+            wxid: wxid.as_bytes().to_vec(),
+            content: content.as_bytes().to_vec(),
+        })
+    })
+}
+
+/// 发送本地图片。只接受本机文件；网络图片/base64 请调用方先保存成本地文件。
+///
+/// `path` 会规范化为绝对 Windows 路径：`/`、`\`、重复分隔符、`.`、`..`
+/// 都会被处理，最终使用 `C:\...` 形式，避免微信进程按自己的当前目录解析。
+pub fn send_image<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
+    validate_wxid(wxid)?;
+    let normalized = normalize_image_path(path.as_ref())?;
+    let path = normalized
+        .to_str()
+        .ok_or_else(|| "图片路径不是有效 UTF-8".to_string())?;
+    if path.len() > 32 * 1024 {
+        return Err("图片路径过长".to_string());
+    }
+
+    let path = path.to_string();
+    enqueue(move |id| {
+        proto::encode_send_image(&proto::SendImageMessage {
+            id,
+            wxid: wxid.as_bytes().to_vec(),
+            path: path.into_bytes(),
+        })
+    })
+}
+
+fn validate_wxid(wxid: &str) -> Result<()> {
+    if wxid.is_empty() || wxid.contains(['\n', '\r']) {
+        return Err("wxid 不能为空或包含换行".to_string());
+    }
+    Ok(())
+}
+
+fn enqueue<F>(build_frame: F) -> Result<SendTicket>
+where
+    F: FnOnce(u64) -> Vec<u8>,
+{
     let session = SESSION
         .lock()
         .map_err(|_| "session 锁异常".to_string())?;
@@ -215,11 +257,7 @@ pub fn send_text(wxid: &str, content: &str) -> Result<SendTicket> {
         return Err("pending 锁异常".to_string());
     }
 
-    let frame = proto::encode_send(&proto::SendMessage {
-        id,
-        wxid: wxid.as_bytes().to_vec(),
-        content: content.as_bytes().to_vec(),
-    });
+    let frame = build_frame(id);
     if session.send_tx.send(frame).is_err() {
         if let Ok(mut pending) = session.pending.lock() {
             pending.remove(&id);
@@ -231,6 +269,40 @@ pub fn send_text(wxid: &str, content: &str) -> Result<SendTicket> {
         id,
         receiver: ack_rx,
     })
+}
+
+fn normalize_image_path(input: &Path) -> Result<PathBuf> {
+    if input.as_os_str().is_empty() {
+        return Err("图片路径不能为空".to_string());
+    }
+    let normalized = normalize_path_lexical(input)?;
+    let metadata = fs::metadata(&normalized)
+        .map_err(|error| format!("图片不存在或不可访问: {}: {error}", normalized.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("图片路径不是文件: {}", normalized.display()));
+    }
+    Ok(normalized)
+}
+
+fn normalize_path_lexical(input: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(input)
+        .map_err(|error| format!("规范化图片路径失败: {error}"))?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if !normalized.is_absolute() {
+        return Err(format!("图片路径不是绝对路径: {}", normalized.display()));
+    }
+    Ok(normalized)
 }
 
 /// 注册消息监听。每个监听有独立线程和有界队列，慢监听不会阻塞其他监听。
@@ -655,5 +727,29 @@ fn inject_dll(pid: u32, dll_path: &Path) -> Result<()> {
             return Err("LoadLibraryW 返回 0，DLL 加载失败（位数/权限/路径）".to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_mixed_windows_path() {
+        let path = normalize_path_lexical(Path::new(r"C:/Users//foo/../bar/./1.png")).unwrap();
+        assert_eq!(path, PathBuf::from(r"C:\Users\bar\1.png"));
+    }
+
+    #[test]
+    fn normalizes_relative_path() {
+        let path = normalize_path_lexical(Path::new(r"foo//bar/./1.png")).unwrap();
+        assert!(path.is_absolute());
+        assert!(path.to_string_lossy().ends_with(r"foo\bar\1.png"));
+    }
+
+    #[test]
+    fn normalizes_unc_path() {
+        let path = normalize_path_lexical(Path::new(r"//server//share//a.png")).unwrap();
+        assert_eq!(path, PathBuf::from(r"\\server\share\a.png"));
     }
 }

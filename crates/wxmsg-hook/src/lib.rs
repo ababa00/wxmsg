@@ -47,6 +47,7 @@ const R_MSGCTX: usize = 0x7023D0;
 const R_SEND: usize = 0x1773830;
 const CTOR_RVA: usize = 0x775600;
 const R_DOADDMSG: usize = 0x17896ED;
+const R_IMGCTOR: usize = 0x1A0D3E0;
 
 const OBJ_TOTAL: usize = 0x1010;
 const IFACE_OFF: usize = 0x10;
@@ -58,11 +59,16 @@ const EXPECT_MSGCTX: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90, 0x00];
 const EXPECT_SEND: &[u8] = &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41];
 const EXPECT_CTOR: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50];
 const EXPECT_RECV: &[u8] = &[0x41, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x4C, 0x8D];
+const EXPECT_IMGCTOR: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50];
+
+const OUT_TEXT: u8 = 0;
+const OUT_IMAGE: u8 = 1;
 
 struct Message {
     id: u64,
+    kind: u8,
     wxid: Vec<u8>,
-    content: Vec<u8>,
+    payload: Vec<u8>,
     attempts: u8,
 }
 
@@ -73,6 +79,7 @@ static SEND_ORIG: AtomicU32 = AtomicU32::new(0);
 static RECV_TARGET: AtomicUsize = AtomicUsize::new(0);
 static RECV_ORIG: AtomicU32 = AtomicU32::new(0);
 static STATUS0: AtomicU32 = AtomicU32::new(0);
+static IMGCTOR_OK: AtomicBool = AtomicBool::new(false);
 
 static VEH_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static SENDING: AtomicBool = AtomicBool::new(false);
@@ -181,6 +188,12 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
             );
         }
     }
+
+    let img_ctor = base + R_IMGCTOR;
+    let img_ok = readable(img_ctor as *const u8, EXPECT_IMGCTOR.len())
+        && std::slice::from_raw_parts(img_ctor as *const u8, EXPECT_IMGCTOR.len())
+            == EXPECT_IMGCTOR;
+    IMGCTOR_OK.store(img_ok, Ordering::SeqCst);
 
     BASE.store(base, Ordering::SeqCst);
     SEND_TARGET.store(send_target, Ordering::SeqCst);
@@ -302,8 +315,24 @@ fn poll_send_pipe(pipe: HANDLE, buffer: &mut Vec<u8>) -> bool {
                         if let Ok(mut queue) = queue.lock() {
                             queue.push_back(Message {
                                 id: message.id,
+                                kind: OUT_TEXT,
                                 wxid: message.wxid,
-                                content: message.content,
+                                payload: message.content,
+                                attempts: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            proto::KIND_SEND_IMAGE => {
+                if let Some(message) = proto::decode_send_image(&payload) {
+                    if let Some(queue) = QUEUE.get() {
+                        if let Ok(mut queue) = queue.lock() {
+                            queue.push_back(Message {
+                                id: message.id,
+                                kind: OUT_IMAGE,
+                                wxid: message.wxid,
+                                payload: message.path,
                                 attempts: 0,
                             });
                         }
@@ -636,6 +665,14 @@ struct Pair {
 }
 
 unsafe fn send_one(base: usize, message: &Message) -> bool {
+    match message.kind {
+        OUT_TEXT => send_text_one(base, &message.wxid, &message.payload),
+        OUT_IMAGE => send_image_one(base, &message.wxid, &message.payload),
+        _ => false,
+    }
+}
+
+unsafe fn alloc_message() -> Option<(*mut u8, *mut u8)> {
     let obj = VirtualAlloc(
         std::ptr::null(),
         OBJ_TOTAL + 0x100,
@@ -649,10 +686,16 @@ unsafe fn send_one(base: usize, message: &Message) -> bool {
         PAGE_READWRITE,
     ) as *mut u8;
     if obj.is_null() || status.is_null() {
-        return false;
+        return None;
     }
     std::ptr::write_bytes(status, 0xAA, STATUS_SZ + 0x100);
+    Some((obj, status))
+}
 
+unsafe fn send_text_one(base: usize, wxid: &[u8], content: &[u8]) -> bool {
+    let Some((obj, status)) = alloc_message() else {
+        return false;
+    };
     let iface = obj.add(IFACE_OFF);
     *(obj.add(0x08) as *mut u32) = 10;
     *(obj.add(0x0C) as *mut u32) = 1;
@@ -663,9 +706,40 @@ unsafe fn send_one(base: usize, message: &Message) -> bool {
 
     *(iface.add(0x118) as *mut i32) = 1;
     *(iface.add(0x11C) as *mut i32) = 0;
-    set_str(iface.add(0xB0), &message.wxid);
-    set_str(iface.add(0x758), &message.content);
+    set_str(iface.add(0xB0), wxid);
+    set_str(iface.add(0x758), content);
 
+    send_object(base, obj, iface, status)
+}
+
+unsafe fn send_image_one(base: usize, wxid: &[u8], path: &[u8]) -> bool {
+    if !IMGCTOR_OK.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some((obj, status)) = alloc_message() else {
+        return false;
+    };
+    let iface = obj.add(IFACE_OFF);
+    std::ptr::write_bytes(iface, 0, 0x1000);
+    *(obj.add(0x08) as *mut u32) = 10;
+    *(obj.add(0x0C) as *mut u32) = 1;
+
+    let ctor: unsafe extern "system" fn(*mut u8) -> *mut u8 =
+        std::mem::transmute(base + R_IMGCTOR);
+    ctor(iface);
+
+    // 真实 UI 图片对象：iface+0x9C=1，iface+0x118=3，路径字段是 std::wstring。
+    *(iface.add(0x9C) as *mut u32) = 1;
+    *(iface.add(0x118) as *mut u32) = 3;
+    *(iface.add(0x11C) as *mut u32) = 0;
+    set_str(iface.add(0xB0), wxid);
+    let wide_path: Vec<u16> = String::from_utf8_lossy(path).encode_utf16().collect();
+    set_wstr(iface.add(0x120), &wide_path);
+
+    send_object(base, obj, iface, status)
+}
+
+unsafe fn send_object(base: usize, obj: *mut u8, iface: *mut u8, status: *mut u8) -> bool {
     let mut elem = [Sp {
         p: iface as *mut c_void,
         ctrl: obj as *mut c_void,
@@ -733,6 +807,30 @@ unsafe fn set_str(p: *mut u8, value: &[u8]) {
         std::ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
         *buffer.add(value.len()) = 0;
         *(p as *mut *mut u8) = buffer;
+        *(p.add(0x10) as *mut usize) = value.len();
+        *(p.add(0x18) as *mut usize) = value.len();
+    }
+}
+
+unsafe fn set_wstr(p: *mut u8, value: &[u16]) {
+    if value.len() <= 7 {
+        std::ptr::write_bytes(p, 0, 0x10);
+        std::ptr::copy_nonoverlapping(value.as_ptr(), p as *mut u16, value.len());
+        *(p.add(0x10) as *mut usize) = value.len();
+        *(p.add(0x18) as *mut usize) = 7;
+    } else {
+        let buffer = VirtualAlloc(
+            std::ptr::null(),
+            (value.len() + 1) * std::mem::size_of::<u16>(),
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        ) as *mut u16;
+        if buffer.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
+        *buffer.add(value.len()) = 0;
+        *(p as *mut *mut u16) = buffer;
         *(p.add(0x10) as *mut usize) = value.len();
         *(p.add(0x18) as *mut usize) = value.len();
     }

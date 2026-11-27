@@ -5,6 +5,7 @@
 
 pub const KIND_SEND: u8 = 1;
 pub const KIND_STOP: u8 = 2;
+pub const KIND_SEND_IMAGE: u8 = 3;
 pub const KIND_READY: u8 = 10;
 pub const KIND_ERROR: u8 = 11;
 pub const KIND_RECV: u8 = 12;
@@ -46,6 +47,13 @@ pub struct SendMessage {
     pub id: u64,
     pub wxid: Vec<u8>,
     pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendImageMessage {
+    pub id: u64,
+    pub wxid: Vec<u8>,
+    pub path: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +99,29 @@ pub fn decode_send(payload: &[u8]) -> Option<SendMessage> {
         wxid,
         content,
     })
+}
+
+pub fn encode_send_image(message: &SendImageMessage) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + 4 + 4 + message.wxid.len() + message.path.len());
+    put_u64(&mut payload, message.id);
+    put_u32(&mut payload, message.wxid.len() as u32);
+    put_u32(&mut payload, message.path.len() as u32);
+    payload.extend_from_slice(&message.wxid);
+    payload.extend_from_slice(&message.path);
+    encode_frame(KIND_SEND_IMAGE, &payload)
+}
+
+pub fn decode_send_image(payload: &[u8]) -> Option<SendImageMessage> {
+    let mut reader = Reader::new(payload);
+    let id = reader.u64()?;
+    let wxid_len = reader.u32()? as usize;
+    let path_len = reader.u32()? as usize;
+    if wxid_len == 0 || wxid_len > 1024 || path_len == 0 || path_len > 32 * 1024 {
+        return None;
+    }
+    let wxid = reader.bytes(wxid_len)?.to_vec();
+    let path = reader.bytes(path_len)?.to_vec();
+    Some(SendImageMessage { id, wxid, path })
 }
 
 pub fn encode_recv(message: &RecvMessage) -> Vec<u8> {
@@ -227,6 +258,19 @@ mod tests {
         let (kind, payload) = parse_frame(&mut frame).unwrap();
         assert_eq!(kind, KIND_SEND);
         assert_eq!(decode_send(&payload), Some(message));
+    }
+
+    #[test]
+    fn send_image_roundtrip() {
+        let message = SendImageMessage {
+            id: 8,
+            wxid: b"filehelper".to_vec(),
+            path: b"C:\\test.png".to_vec(),
+        };
+        let mut frame = encode_send_image(&message);
+        let (kind, payload) = parse_frame(&mut frame).unwrap();
+        assert_eq!(kind, KIND_SEND_IMAGE);
+        assert_eq!(decode_send_image(&payload), Some(message));
     }
 
     #[test]

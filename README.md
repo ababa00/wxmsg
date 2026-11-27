@@ -1,6 +1,6 @@
 # wxmsg
 
-微信 4.2.0.53 的最简文本消息收发库。没有 HTTP，消息不走文件，宿主和
+微信 4.2.0.53 的最简消息收发库。没有 HTTP，消息不走文件，宿主和
 注入 DLL 通过命名管道通信。
 
 ```rust
@@ -23,12 +23,24 @@ wxmsg::unload()?;
 // wxmsg::off_msg(id);
 ```
 
+图片只支持**本地文件**：
+
+```rust
+let ticket = wxmsg::send_image("filehelper", "C:/Users/me/Desktop/1.png")?;
+ticket.wait()?;
+```
+
+`send_image` 会用 `std::path::absolute` + `Path::components()` 把路径规范成
+绝对 Windows 路径（`/`、`\`、`//`、`.`、`..` 都处理），最终以
+`C:\...` 形式交给微信。网络图片/base64 请调用方自己下载或解码成本地文件后再发。
+
 ## 运行
 
 ```text
 cargo build --release
 target\release\wxmsg-demo.exe      # 发 hello
 target\release\wxmsg-listen.exe    # 监听 60 秒，可传秒数
+target\release\wxmsg-image.exe <本地图片路径>
 ```
 
 程序会在 `target\release` 找 `wxmsg_hook.dll`，也可以用环境变量
@@ -38,9 +50,9 @@ target\release\wxmsg-listen.exe    # 监听 60 秒，可传秒数
 
 ```text
 crates/wxmsg-proto  宿主 <-> DLL 的管道帧协议
-crates/wxmsg        库：inject / on_msg / off_msg / send_text / unload
+crates/wxmsg        库：inject / on_msg / off_msg / send_text / send_image / unload
 crates/wxmsg-hook   注入到 Weixin.exe 的 Hook DLL
-crates/wxmsg-demo   发送示例、监听示例
+crates/wxmsg-demo   文本、监听、图片示例
 ```
 
 ## 通信与并发

@@ -48,6 +48,7 @@ const R_SEND: usize = 0x1773830;
 const CTOR_RVA: usize = 0x775600;
 const R_DOADDMSG: usize = 0x17896ED;
 const R_IMGCTOR: usize = 0x1A0D3E0;
+const R_VIDCTOR: usize = 0x1A0E7F0;
 
 const OBJ_TOTAL: usize = 0x1010;
 const IFACE_OFF: usize = 0x10;
@@ -60,9 +61,11 @@ const EXPECT_SEND: &[u8] = &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41];
 const EXPECT_CTOR: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50];
 const EXPECT_RECV: &[u8] = &[0x41, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x4C, 0x8D];
 const EXPECT_IMGCTOR: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50];
+const EXPECT_VIDCTOR: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x60];
 
 const OUT_TEXT: u8 = 0;
 const OUT_IMAGE: u8 = 1;
+const OUT_VIDEO: u8 = 2;
 
 struct Message {
     id: u64,
@@ -80,6 +83,7 @@ static RECV_TARGET: AtomicUsize = AtomicUsize::new(0);
 static RECV_ORIG: AtomicU32 = AtomicU32::new(0);
 static STATUS0: AtomicU32 = AtomicU32::new(0);
 static IMGCTOR_OK: AtomicBool = AtomicBool::new(false);
+static VIDCTOR_OK: AtomicBool = AtomicBool::new(false);
 
 static VEH_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static SENDING: AtomicBool = AtomicBool::new(false);
@@ -194,6 +198,12 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         && std::slice::from_raw_parts(img_ctor as *const u8, EXPECT_IMGCTOR.len())
             == EXPECT_IMGCTOR;
     IMGCTOR_OK.store(img_ok, Ordering::SeqCst);
+
+    let vid_ctor = base + R_VIDCTOR;
+    let vid_ok = readable(vid_ctor as *const u8, EXPECT_VIDCTOR.len())
+        && std::slice::from_raw_parts(vid_ctor as *const u8, EXPECT_VIDCTOR.len())
+            == EXPECT_VIDCTOR;
+    VIDCTOR_OK.store(vid_ok, Ordering::SeqCst);
 
     BASE.store(base, Ordering::SeqCst);
     SEND_TARGET.store(send_target, Ordering::SeqCst);
@@ -331,6 +341,21 @@ fn poll_send_pipe(pipe: HANDLE, buffer: &mut Vec<u8>) -> bool {
                             queue.push_back(Message {
                                 id: message.id,
                                 kind: OUT_IMAGE,
+                                wxid: message.wxid,
+                                payload: message.path,
+                                attempts: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            proto::KIND_SEND_VIDEO => {
+                if let Some(message) = proto::decode_send_video(&payload) {
+                    if let Some(queue) = QUEUE.get() {
+                        if let Ok(mut queue) = queue.lock() {
+                            queue.push_back(Message {
+                                id: message.id,
+                                kind: OUT_VIDEO,
                                 wxid: message.wxid,
                                 payload: message.path,
                                 attempts: 0,
@@ -668,6 +693,7 @@ unsafe fn send_one(base: usize, message: &Message) -> bool {
     match message.kind {
         OUT_TEXT => send_text_one(base, &message.wxid, &message.payload),
         OUT_IMAGE => send_image_one(base, &message.wxid, &message.payload),
+        OUT_VIDEO => send_video_one(base, &message.wxid, &message.payload),
         _ => false,
     }
 }
@@ -708,6 +734,32 @@ unsafe fn send_text_one(base: usize, wxid: &[u8], content: &[u8]) -> bool {
     *(iface.add(0x11C) as *mut i32) = 0;
     set_str(iface.add(0xB0), wxid);
     set_str(iface.add(0x758), content);
+
+    send_object(base, obj, iface, status)
+}
+
+unsafe fn send_video_one(base: usize, wxid: &[u8], path: &[u8]) -> bool {
+    if !VIDCTOR_OK.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some((obj, status)) = alloc_message() else {
+        return false;
+    };
+    let iface = obj.add(IFACE_OFF);
+    std::ptr::write_bytes(iface, 0, 0x1000);
+    *(obj.add(0x08) as *mut u32) = 10;
+    *(obj.add(0x0C) as *mut u32) = 1;
+
+    let ctor: unsafe extern "system" fn(*mut u8) -> *mut u8 =
+        std::mem::transmute(base + R_VIDCTOR);
+    ctor(iface);
+
+    *(iface.add(0x9C) as *mut u32) = 1;
+    *(iface.add(0x118) as *mut u32) = 43;
+    *(iface.add(0x11C) as *mut u32) = 0;
+    set_str(iface.add(0xB0), wxid);
+    let wide_path: Vec<u16> = String::from_utf8_lossy(path).encode_utf16().collect();
+    set_wstr(iface.add(0x120), &wide_path);
 
     send_object(base, obj, iface, status)
 }

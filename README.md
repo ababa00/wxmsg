@@ -23,15 +23,18 @@ wxmsg::unload()?;
 // wxmsg::off_msg(id);
 ```
 
-图片只支持**本地文件**：
+图片/视频只支持**本地文件**：
 
 ```rust
 let ticket = wxmsg::send_image("filehelper", r"C:\Users\me\Desktop\1.png")?;
 ticket.wait()?;
+
+let ticket = wxmsg::send_video("filehelper", r"C:\Users\me\Desktop\1.mp4")?;
+ticket.wait()?;
 ```
 
 路径原样交给微信，库不解析、不规范化，只检查路径是否存在。调用方负责传入
-微信可访问的本地路径，建议使用绝对 Windows 路径。网络图片/base64 请调用方
+微信可访问的本地路径，建议使用绝对 Windows 路径。网络图片/base64/视频请调用方
 自己下载或解码成本地文件后再发。
 
 ## 运行
@@ -41,6 +44,7 @@ cargo build --release
 target\release\wxmsg-demo.exe      # 发 hello
 target\release\wxmsg-listen.exe    # 监听 60 秒，可传秒数
 target\release\wxmsg-image.exe <本地图片路径>
+target\release\wxmsg-video.exe <本地视频路径>
 ```
 
 程序会在 `target\release` 找 `wxmsg_hook.dll`，也可以用环境变量
@@ -50,7 +54,7 @@ target\release\wxmsg-image.exe <本地图片路径>
 
 ```text
 crates/wxmsg-proto  宿主 <-> DLL 的管道帧协议
-crates/wxmsg        库：inject / on_msg / off_msg / send_text / send_image / unload
+crates/wxmsg        库：inject / on_msg / off_msg / send_text / send_image / send_video / unload
 crates/wxmsg-hook   注入到 Weixin.exe 的 Hook DLL
 crates/wxmsg-demo   文本、监听、图片示例
 ```

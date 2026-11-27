@@ -213,21 +213,7 @@ pub fn send_text(wxid: &str, content: &str) -> Result<SendTicket> {
 /// 调用方负责传入微信可访问的路径，建议使用绝对 Windows 路径。
 pub fn send_image<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
     validate_wxid(wxid)?;
-    let path = path.as_ref();
-    if path.as_os_str().is_empty() {
-        return Err("图片路径不能为空".to_string());
-    }
-    if !path.exists() {
-        return Err(format!("图片不存在: {}", path.display()));
-    }
-    let path = path
-        .to_str()
-        .ok_or_else(|| "图片路径不是有效 UTF-8".to_string())?;
-    if path.len() > 32 * 1024 {
-        return Err("图片路径过长".to_string());
-    }
-
-    let path = path.to_string();
+    let path = checked_local_path(path.as_ref(), "图片")?.to_string();
     enqueue(move |id| {
         proto::encode_send_image(&proto::SendImageMessage {
             id,
@@ -235,6 +221,37 @@ pub fn send_image<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
             path: path.into_bytes(),
         })
     })
+}
+
+/// 发送本地视频。只接受本机文件；网络视频请调用方先保存成本地文件。
+///
+/// 路径原样交给微信，库不做解析或规范化；只检查路径是否存在。
+pub fn send_video<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
+    validate_wxid(wxid)?;
+    let path = checked_local_path(path.as_ref(), "视频")?.to_string();
+    enqueue(move |id| {
+        proto::encode_send_video(&proto::SendVideoMessage {
+            id,
+            wxid: wxid.as_bytes().to_vec(),
+            path: path.into_bytes(),
+        })
+    })
+}
+
+fn checked_local_path<'a>(path: &'a Path, kind: &str) -> Result<&'a str> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{kind}路径不能为空"));
+    }
+    if !path.exists() {
+        return Err(format!("{kind}不存在: {}", path.display()));
+    }
+    let path = path
+        .to_str()
+        .ok_or_else(|| format!("{kind}路径不是有效 UTF-8"))?;
+    if path.len() > 32 * 1024 {
+        return Err(format!("{kind}路径过长"));
+    }
+    Ok(path)
 }
 
 fn validate_wxid(wxid: &str) -> Result<()> {

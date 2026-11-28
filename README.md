@@ -5,13 +5,11 @@
 ## 使用方式一：桌面程序
 
 1. 打开 [Releases](https://github.com/zhuweiyou/wxmsg/releases)，下载最新的 `wxmsg-windows.zip`。
-2. 解压后确认 `wxmsg-gui.exe` 和 `wxmsg_hook.dll` 在同一目录。Windows 10/11 通常已内置 WebView2 Runtime。
+2. 解压后确认 `wxmsg-gui.exe` 和 `wxmsg_hook.dll` 在同一目录。
 3. 建议以管理员身份运行 `wxmsg-gui.exe`（需要与微信同权限）。
 4. 在界面中配置 HTTP 端口、Token 和消息回调地址，然后点击“启动服务”和“注入”。回调地址可以添加多条，启用的都会收到通知且互不影响。
 
 程序会自动读写同目录的 `config.toml`，下次打开保持上次配置；也可以直接手动编辑该文件，效果等价。
-
-macOS 可以打开桌面程序查看界面效果，但由于目标微信为 Windows 版本，注入和监听不可用，这是预期行为。
 
 ## 使用方式二：作为 Rust 依赖
 

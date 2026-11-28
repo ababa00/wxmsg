@@ -57,7 +57,7 @@ Frida 只读内存，不调用微信函数、不改消息内容。但 Frida 的 
 示例：
 
 ```text
-C:\work\wx-channel-test\.frida-test\node_modules\frida
+C:\path\to\wxmsg\.frida-test\node_modules\frida
 ```
 
 启动前确认目标 PID（当前窗口标题为“微信”的 `Weixin.exe` 主进程）：
@@ -66,8 +66,8 @@ C:\work\wx-channel-test\.frida-test\node_modules\frida
 Get-Process Weixin | Select-Object Id,MainWindowTitle,WorkingSet64
 ```
 
-一般取 WorkingSet 最大的 `Weixin.exe`。脚本默认 PID `23408`，可以通过环境变量
-`WXMSG_PID` 覆盖。
+一般取 WorkingSet 最大的 `Weixin.exe`。通过环境变量 `WXMSG_PID` 指定 PID
+（未设置时脚本使用示例值 `23408`）。
 
 ---
 
@@ -83,7 +83,7 @@ tools/frida/capture_dosend.js
 运行：
 
 ```powershell
-$env:NODE_PATH = "C:\work\wx-channel-test\.frida-test\node_modules"
+$env:NODE_PATH = "C:\path\to\wxmsg\.frida-test\node_modules"
 $env:WXMSG_PID = "23408"
 node tools\frida\capture_node.js
 ```
@@ -92,7 +92,7 @@ node tools\frida\capture_node.js
 
 ```powershell
 $env:WXMSG_CAPTURE_SECONDS = "300"
-$env:WXMSG_CAPTURE_DIR = "C:\work\wx-channel-test\wxmsg\tools\frida\captures"
+$env:WXMSG_CAPTURE_DIR = "C:\path\to\wxmsg\tools\frida\captures"
 ```
 
 然后**手动在微信 UI 里发消息**。抓取结果：

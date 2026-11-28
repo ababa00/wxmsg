@@ -11,22 +11,18 @@
 
 ---
 
-## 1. 原代码状态（已移除）
+## 1. 当前仓库状态
 
-仓库：`C:\work\wx-channel-test\wxmsg`
+当前仓库**不包含** `send_xml` / `send_refer_text` 实现，以下内容均为历史逆向记录，
+仅用于后续实现真实 appmsg 时参考。
 
-- 分支：`main`
-- 最近提交：`0844406 Add send_xml API and reply_text XML builder`
-- 工作区里还有一次未提交改名：
-  - `reply_text` → `send_refer_text`
-  - `crates/wxmsg-demo/src/bin/reply.rs` 已同步改名
-- 已实现但**发送不工作**：
-  - `crates/wxmsg-proto/src/lib.rs`：`KIND_SEND_XML = 5`、`SendXmlMessage` 编解码
-  - `crates/wxmsg/src/lib.rs`：`send_xml`、`send_refer_text`、`xml_escape`
-  - `crates/wxmsg-hook/src/lib.rs`：`OUT_XML`、`send_xml_one`（走文本消息对象 + `DoSend`）
-  - `crates/wxmsg-demo/src/bin/xml.rs`：`wxmsg-xml <xml-file> [wxid]`
-  - `crates/wxmsg-demo/src/bin/reply.rs`：`wxmsg-reply <self_wxid> [to_wxid] [needle]`
-- 结论：`send_xml_one` 用文本消息对象塞 appmsg XML，`DoSend` 返回 `status0=0x00`，不可用。不要继续在这条路上猜字段。
+历史记录中的旧仓库路径为 `C:\work\wx-channel-test\wxmsg`，旧提交为
+`0844406`。相关假实现和 demo 已在本仓库移除。
+
+历史实现曾包含 `KIND_SEND_XML` / `SendXmlMessage`、`send_xml` / `send_refer_text`、
+`OUT_XML` / `send_xml_one`，以及 `wxmsg-xml` / `wxmsg-reply` 两个 demo。
+结论：`send_xml_one` 用文本消息对象塞 appmsg XML，`DoSend` 返回
+`status0=0x00`，不可用。不要继续在这条路上猜字段。
 
 ---
 
@@ -79,7 +75,7 @@ GetCoroCtx (RVA 0x211A0)
 
 ## 4. DoSend 对 appmsg 不工作（已排除）
 
-使用 `wxmsg-xml` 实测：
+历史 `wxmsg-xml` 测试结果（该工具已移除）：
 
 | 内容 | 结果 |
 |---|---|
@@ -302,23 +298,15 @@ GetCoroCtx (0x211A0)
 
 ---
 
-## 8. 测试与调试资产（gitignored）
+## 8. 测试与调试资产
 
-`C:\work\wx-channel-test\wxmsg\target\`：
+当前仓库保留的 Frida 工具只有：
 
-- `sample_card.xml`、`sample_card_msg.xml`、`real_reply.xml`
-- `card_scan.jsonl`、`card_dumps/`
-- `reply_dumps/`、`reply_light/`、`world_dumps/`
-- `net_capture.jsonl`、`card_send_hooks.jsonl`
-- Frida 脚本：
-  - `capture_net_node.js`
-  - `capture_card_send_node.js`
-  - `capture_reply_light_node.js`
-  - `scan_card_node.js`
-  - `scan_reply_node.js`
-  - `scan_world_node.js`
-  - `dump_card_hits_node.js`
-  - `dump_live_node.js`
+- `tools/frida/capture_dosend.js`
+- `tools/frida/capture_node.js`
+
+抓包输出目录 `tools/frida/captures/` 已在 `.gitignore` 中忽略。历史文档中提到的
+`target/sample_card.xml`、`reply_light/` 等样本属于旧仓库，不在当前仓库内。
 
 ### 注意事项
 
@@ -370,14 +358,10 @@ pub fn send_refer_text(
 
 ---
 
-## 11. 复现命令
+## 11. 历史复现命令（工具已移除）
 
-```bash
-cd C:/work/wx-channel-test/wxmsg
-cargo build --workspace
-./target/debug/wxmsg-xml.exe target/real_reply.xml
-./target/debug/wxmsg-reply.exe <self_wxid> filehelper hello
-```
+当前仓库没有 `wxmsg-xml.exe` / `wxmsg-reply.exe`。如需复现，应先按本文真实
+appmsg 发送路径实现，再补充对应测试工具。
 
 测试微信进程：
 

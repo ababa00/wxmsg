@@ -33,7 +33,6 @@ macOS 上 `wxmsg-gui` 使用 `src/backend.rs` 的预览后端：GUI 正常打开
 ## GUI（wxmsg-gui）
 
 - 使用 `wry` + `tao` 作为 WebView 外壳，界面为 `crates/wxmsg-gui/src/ui/index.html` + 官方 Bootstrap 5.3.9 CSS（`src/ui/bootstrap.min.css`）。
-- Windows 发布机需要 WebView2 Runtime（Windows 10/11 通常已内置）。
 - 配置文件模块：`crates/wxmsg-gui/src/config.rs`，配置文件为程序同目录的 `config.toml`（当前目录已有该文件时优先使用当前目录；`WXMSG_CONFIG` 可覆盖路径）。
 - 配置字段：
   ```toml

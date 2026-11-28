@@ -1,4 +1,4 @@
-// 只读 Frida 脚本：Hook Weixin.dll!DoSend，抓 UI 发文件/视频/卡片的真实对象。
+// 只读 Frida 脚本：Hook Weixin.dll!DoSend，抓 UI 发文件/视频的真实对象（卡片不经过 DoSend）。
 function readStdString(ptr, limit) {
   try {
     const size = ptr.add(0x10).readU64().toNumber();

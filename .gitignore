@@ -1,0 +1,14 @@
+/target/
+
+# 本地配置与日志
+config.toml
+wxmsg-http.json
+*.log
+
+# 开发工具与系统文件
+.DS_Store
+.idea/
+.vscode/
+
+# Frida 抓包产物
+/tools/frida/captures/

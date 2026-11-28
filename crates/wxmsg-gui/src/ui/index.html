@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN" data-bs-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wxmsg</title>
+  <style>__BOOTSTRAP_CSS__</style>
+  <style>
+    body { background: #f4f6fb; color: #1f2a3d; }
+    .navbar { min-height: 58px; }
+    .card { border: 1px solid #e4eaf3; border-radius: 12px; }
+    .card-header { background: #fff; border-bottom: 1px solid #edf1f7; padding: .7rem .9rem; }
+    .card-body { padding: .9rem; }
+    .nav-pills .nav-link { color: #536177; border-radius: 8px; padding: .5rem .7rem; font-size: .8rem; text-align: left; }
+    .nav-pills .nav-link:hover { background: #f0f4fb; color: #1f2a3d; }
+    .nav-pills .nav-link.active { background: #2563eb; color: #fff !important; box-shadow: none; }
+    .btn { border-radius: 7px; font-size: .78rem; }
+    .form-control, .form-select { border-radius: 7px; font-size: .78rem; }
+    .form-label { font-size: .72rem; color: #68758b; }
+    .table { font-size: .76rem; }
+    .table > :not(caption) > * > * { padding: .5rem .55rem; }
+    .table thead th { color: #68758b; font-weight: 600; background: #fbfcfe; }
+    .badge { font-weight: 550; }
+  </style></head>
+<body class="bg-body-tertiary">
+  <nav class="navbar bg-white border-bottom">
+    <div class="container-fluid">
+      <div class="d-flex align-items-center gap-2">
+        <span class="badge text-bg-primary fs-6">wx</span>
+        <div>
+          <div class="fw-semibold">wxmsg</div>
+          <div class="text-secondary small">微信消息网关 · Windows 4.2.0.53</div>
+        </div>
+      </div>
+      <div class="d-flex align-items-center gap-2">
+        <span id="httpBadge" class="badge rounded-pill text-bg-secondary">HTTP 已停止</span>
+        <span id="hookBadge" class="badge rounded-pill text-bg-secondary">HOOK 未注入</span>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container-fluid py-3">
+    <div id="noticeArea"></div>
+    <div class="row g-3">
+      <div class="col-2">
+        <div class="card">
+          <div class="card-body p-2">
+            <div class="nav flex-column nav-pills gap-1" id="mainTabs">
+              <button class="nav-link active text-start" data-pane="pane-service">服务配置</button>
+              <button class="nav-link text-start" data-pane="pane-callbacks">消息回调</button>
+              <button class="nav-link text-start" data-pane="pane-hook">Hook 控制</button>
+              <button class="nav-link text-start" data-pane="pane-messages">实时消息</button>
+              <button class="nav-link text-start" data-pane="pane-log">运行日志</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-10">
+        <div id="pane-service" class="pane">
+          <div class="card">
+            <div class="card-header fw-semibold">服务配置</div>
+            <div class="card-body">
+              <div class="row g-2 mb-2">
+                <div class="col-7">
+                  <label class="form-label" for="host">监听地址</label>
+                  <input id="host" class="form-control" value="127.0.0.1">
+                </div>
+                <div class="col-5">
+                  <label class="form-label" for="port">HTTP 端口</label>
+                  <input id="port" class="form-control" type="number" min="0" max="65535" value="9999">
+                </div>
+              </div>
+              <div class="mb-2">
+                <label class="form-label" for="token">Token（可选）</label>
+                <input id="token" class="form-control" type="password" placeholder="留空表示不鉴权">
+              </div>
+              <div class="form-check mb-3">
+                <input id="autoInject" class="form-check-input" type="checkbox">
+                <label class="form-check-label small text-secondary" for="autoInject">启动时自动注入并开始监听</label>
+              </div>
+              <div class="d-flex gap-2">
+                <button id="startBtn" class="btn btn-primary flex-fill">启动服务</button>
+                <button id="stopBtn" class="btn btn-outline-secondary flex-fill">停止服务</button>
+                <button id="saveBtn" class="btn btn-outline-primary flex-fill">保存配置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="pane-callbacks" class="pane d-none">
+          <div class="card">
+            <div class="card-header">
+              <div class="fw-semibold">消息回调地址</div>
+              <div class="text-secondary small">启用的地址都会收到通知，互不影响</div>
+            </div>
+            <div class="card-body">
+              <div id="callbackList" class="vstack gap-2"></div>
+              <button id="addCallbackBtn" class="btn btn-outline-secondary w-100 mt-3">＋ 添加回调地址</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="pane-hook" class="pane d-none">
+          <div class="card">
+            <div class="card-header fw-semibold">Hook 控制</div>
+            <div class="card-body">
+              <div class="d-flex gap-2 mb-3">
+                <button id="injectBtn" class="btn btn-primary flex-fill">注入</button>
+                <button id="unloadBtn" class="btn btn-outline-secondary flex-fill">卸载</button>
+                <button id="listenBtn" class="btn btn-outline-secondary flex-fill">监听</button>
+              </div>
+              <div id="statusText" class="text-secondary small">状态：未注入 · 未监听</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="pane-messages" class="pane d-none">
+          <div class="card">
+            <div class="card-header d-flex justify-content-between align-items-center">
+              <span class="fw-semibold">实时消息</span>
+              <span id="messageCount" class="badge rounded-pill text-bg-secondary">0 条</span>
+            </div>
+            <div class="table-responsive">
+              <table id="messageTable" class="table table-striped table-hover align-middle mb-0">
+                <thead>
+                  <tr><th>序号</th><th>时间</th><th>类型</th><th>来自</th><th>内容</th></tr>
+                </thead>
+                <tbody id="messageBody"></tbody>
+              </table>
+              <div id="emptyState" class="text-center text-secondary py-5">暂时还没有收到消息</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="pane-log" class="pane d-none">
+          <div class="card">
+            <div class="card-header d-flex justify-content-between align-items-center">
+              <span class="fw-semibold">运行日志</span>
+              <span class="text-secondary small">配置与操作记录</span>
+            </div>
+            <pre id="logBox" class="m-0 p-3 bg-body-tertiary border-top" style="min-height:320px;max-height:520px;overflow:auto;"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const INITIAL_STATE = __INITIAL_STATE__;
+    const $ = (id) => document.getElementById(id);
+
+    function post(cmd, extra) {
+      const payload = Object.assign({ cmd: cmd }, extra || {});
+      if (window.ipc && window.ipc.postMessage) {
+        window.ipc.postMessage(JSON.stringify(payload));
+      }
+    }
+
+    function setBadge(el, text, style) {
+      el.textContent = text;
+      el.className = 'badge rounded-pill ' + style;
+    }
+
+    function activatePane(id) {
+      document.querySelectorAll('.pane').forEach((pane) => pane.classList.add('d-none'));
+      $(id).classList.remove('d-none');
+      document.querySelectorAll('#mainTabs .nav-link').forEach((link) => {
+        link.classList.toggle('active', link.dataset.pane === id);
+      });
+    }
+
+    function addCallbackRow(url, enabled) {
+      const row = document.createElement('div');
+      row.className = 'd-flex gap-2 align-items-center border rounded p-2 bg-body-tertiary';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'form-check-input m-0';
+      checkbox.checked = enabled !== false;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'form-control flex-grow-1';
+      input.placeholder = 'http://127.0.0.1:8080/msg';
+      input.value = url || '';
+      const remove = document.createElement('button');
+      remove.className = 'btn btn-sm btn-outline-danger text-nowrap flex-shrink-0';
+      remove.textContent = '删除';
+      remove.onclick = () => row.remove();
+      row.append(checkbox, input, remove);
+      $('callbackList').appendChild(row);
+    }
+
+    function renderConfig(config) {
+      $('host').value = config.host || '127.0.0.1';
+      $('port').value = config.port || 9999;
+      $('token').value = config.token || '';
+      $('autoInject').checked = !!config.auto_inject;
+      $('callbackList').innerHTML = '';
+      (config.callbacks || []).forEach((item) => addCallbackRow(item.url, item.enabled));
+    }
+
+    function collectConfig() {
+      const callbacks = Array.from($('callbackList').children).map((row) => {
+        const checkbox = row.querySelector('input[type=checkbox]');
+        const input = row.querySelector('input[type=text]');
+        return { url: input.value.trim(), enabled: checkbox.checked };
+      });
+      return {
+        host: $('host').value.trim(),
+        port: parseInt($('port').value || '0', 10),
+        token: $('token').value.trim(),
+        auto_inject: $('autoInject').checked,
+        callbacks: callbacks
+      };
+    }
+
+    function renderMessages(messages) {
+      const body = $('messageBody');
+      body.innerHTML = '';
+      const list = (messages || []).slice().reverse();
+      $('messageCount').textContent = list.length + ' 条';
+      $('emptyState').style.display = list.length ? 'none' : 'block';
+      $('messageTable').style.display = list.length ? '' : 'none';
+      list.forEach((message) => {
+        const tr = document.createElement('tr');
+        [message.seq, message.timestamp, message.msg_type, message.from, message.content]
+          .forEach((value) => {
+            const td = document.createElement('td');
+            td.textContent = value === undefined || value === null ? '' : String(value);
+            if (String(value).length > 100) td.title = String(value);
+            tr.appendChild(td);
+          });
+        body.appendChild(tr);
+      });
+    }
+
+    function updateStatus(status, serverRunning) {
+      setBadge($('httpBadge'), serverRunning ? 'HTTP 运行中' : 'HTTP 已停止',
+        serverRunning ? 'text-bg-primary' : 'text-bg-secondary');
+      setBadge($('hookBadge'), status.injected ? 'HOOK 已注入' : 'HOOK 未注入',
+        status.injected ? 'text-bg-success' : 'text-bg-secondary');
+      $('statusText').textContent = '状态：' + (status.injected ? '已注入' : '未注入') +
+        ' · ' + (status.listening ? '监听中' : '未监听') +
+        ' · 回调 ' + (status.callbacks || 0) + ' 个 · 队列 ' + (status.queued || 0) + ' 条';
+      $('startBtn').disabled = serverRunning;
+      $('stopBtn').disabled = !serverRunning;
+      $('injectBtn').disabled = !serverRunning || status.injected;
+      $('unloadBtn').disabled = !status.injected;
+      $('listenBtn').disabled = !status.injected;
+      $('listenBtn').textContent = status.listening ? '取消监听' : '监听';
+      window.__listening = !!status.listening;
+    }
+
+    function applyState(message) {
+      if (!message) return;
+      if (!window.__configLoaded && message.config) {
+        renderConfig(message.config);
+        window.__configLoaded = true;
+      }
+      updateStatus(message.status || {}, !!message.server_running);
+      renderMessages(message.messages || []);
+      $('logBox').textContent = message.log || '';
+      if (message.notice) {
+        const node = document.createElement('div');
+        node.className = 'alert alert-' + (message.notice.level || 'info') + ' py-2';
+        node.textContent = message.notice.text;
+        $('noticeArea').appendChild(node);
+        setTimeout(() => node.remove(), 3500);
+      }
+    }
+
+    window.onNative = applyState;
+    document.querySelectorAll('#mainTabs .nav-link').forEach((link) => {
+      link.onclick = () => activatePane(link.dataset.pane);
+    });
+
+    $('startBtn').onclick = () => post('start_server');
+    $('stopBtn').onclick = () => post('stop_server');
+    $('saveBtn').onclick = () => post('save_config', { config: collectConfig() });
+    $('injectBtn').onclick = () => post('inject');
+    $('unloadBtn').onclick = () => post('unload');
+    $('listenBtn').onclick = () => post(window.__listening ? 'unlisten' : 'listen');
+    $('addCallbackBtn').onclick = () => addCallbackRow('', true);
+
+    if (INITIAL_STATE) applyState(INITIAL_STATE);
+    setInterval(() => post('sync'), 800);
+  </script>
+</body>
+</html>

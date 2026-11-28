@@ -1,5 +1,6 @@
 //! HTTP 路由、全局状态与 wxmsg 调用封装。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -12,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::callback::CallbackQueue;
@@ -21,28 +22,21 @@ use crate::callback::CallbackQueue;
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// HTTP 并发请求上限。
 pub const MAX_CONNECTIONS: usize = 64;
+/// GUI 最近消息缓冲上限。
+const RECENT_MESSAGES_CAPACITY: usize = 1000;
 
 /// 服务全局状态。
 pub(crate) struct AppState {
     started: Instant,
     injected: AtomicBool,
-    listener_id: AtomicU64,
+    listener_id: Arc<AtomicU64>,
     next_seq: Arc<AtomicU64>,
     token: Option<String>,
-    callback_queue: Option<Arc<CallbackQueue>>,
+    callback_queues: Vec<Arc<CallbackQueue>>,
+    recent_messages: Arc<Mutex<VecDeque<crate::MessageRecord>>>,
     connection_limit: Arc<tokio::sync::Semaphore>,
     inject_lock: Mutex<()>,
-}
-
-/// 回调消息体。字段顺序与 README 示例保持一致。
-#[derive(Debug, Serialize)]
-struct MessagePayload {
-    seq: u64,
-    msg_type: i32,
-    timestamp: u64,
-    msg_id: u64,
-    from: String,
-    content: String,
+    listen_lock: Mutex<()>,
 }
 
 /// 带 HTTP 状态码的业务错误。
@@ -68,66 +62,104 @@ impl ApiError {
 }
 
 impl AppState {
-    pub(crate) fn new(token: Option<String>, callback_url: Option<String>) -> Self {
-        let callback_queue = match callback_url {
-            Some(url) if url.starts_with("http://") => Some(crate::callback::start_worker(url)),
-            Some(url) => {
-                eprintln!("[wxmsg-http] 消息回调只支持 http://，已跳过: {url}");
-                None
-            }
-            None => None,
-        };
+    pub(crate) fn new(token: Option<String>, callback_urls: Vec<String>) -> Self {
+        let callback_queues = callback_urls
+            .into_iter()
+            .map(crate::callback::start_worker)
+            .collect();
         Self {
             started: Instant::now(),
             injected: AtomicBool::new(false),
-            listener_id: AtomicU64::new(0),
+            listener_id: Arc::new(AtomicU64::new(0)),
             next_seq: Arc::new(AtomicU64::new(1)),
             token,
-            callback_queue,
+            callback_queues,
+            recent_messages: Arc::new(Mutex::new(VecDeque::new())),
             connection_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             inject_lock: Mutex::new(()),
+            listen_lock: Mutex::new(()),
         }
     }
 
-    /// 注入并注册消息订阅。重复注入返回 409。
+    /// 仅注入 Hook，不注册消息订阅。重复注入返回 409。
     pub(crate) fn inject(&self) -> Result<(), ApiError> {
         let _guard = self
             .inject_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.injected.load(Ordering::SeqCst) {
+        if self.is_injected() {
             return Err(ApiError::conflict("已经注入；请先调用 /unload"));
         }
 
         match wxmsg::inject() {
-            Ok(()) => match wxmsg::on_msg() {
-                Ok(subscription) => {
-                    let id = subscription.id();
-                    self.start_message_pump(subscription);
-                    self.listener_id.store(id, Ordering::SeqCst);
-                    self.injected.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-                Err(error) => {
-                    let _ = wxmsg::unload();
-                    Err(ApiError::internal(format!("注册消息监听失败: {error}")))
-                }
-            },
+            Ok(()) => {
+                self.injected.store(true, Ordering::SeqCst);
+                // 新会话没有监听；顺手清掉旧会话可能遗留的 listener id。
+                self.listener_id.store(0, Ordering::SeqCst);
+                Ok(())
+            }
             Err(error) if error.contains("已经注入") => Err(ApiError::conflict(error)),
             Err(error) => Err(ApiError::internal(error)),
         }
     }
 
+    /// 注入后注册消息订阅并启动唯一的消息消费线程。
+    pub(crate) fn inject_and_listen(&self) -> Result<(), ApiError> {
+        self.inject()?;
+        if let Err(error) = self.start_listen() {
+            let _ = self.unload();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 注册消息订阅；未注入或重复监听返回 409。
+    pub(crate) fn start_listen(&self) -> Result<(), ApiError> {
+        let _guard = self
+            .listen_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.is_injected() {
+            return Err(ApiError::conflict("尚未注入；请先调用 /inject"));
+        }
+        if self.listener_id.load(Ordering::SeqCst) != 0 {
+            return Err(ApiError::conflict("已经在监听"));
+        }
+
+        match wxmsg::on_msg() {
+            Ok(subscription) => {
+                let id = subscription.id();
+                self.start_message_pump(subscription);
+                self.listener_id.store(id, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => Err(ApiError::internal(format!("注册消息监听失败: {error}"))),
+        }
+    }
+
+    /// 取消消息订阅；未监听返回 409。
+    pub(crate) fn stop_listen(&self) -> Result<(), ApiError> {
+        let _guard = self
+            .listen_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = self.listener_id.swap(0, Ordering::SeqCst);
+        if id == 0 {
+            return Err(ApiError::conflict("尚未监听"));
+        }
+        wxmsg::off_msg(id);
+        Ok(())
+    }
+
     /// 唯一的消息消费线程：只做回调队列投递，不做网络 I/O。
     fn start_message_pump(&self, subscription: wxmsg::Subscription) {
-        let callback_queue = self.callback_queue.clone();
+        let callback_queues = self.callback_queues.clone();
+        let recent_messages = self.recent_messages.clone();
         let next_seq = self.next_seq.clone();
+        let listener_id = self.listener_id.clone();
         std::thread::spawn(move || {
             while let Ok(message) = subscription.recv() {
-                let Some(callback) = &callback_queue else {
-                    continue;
-                };
-                let payload = MessagePayload {
+                let payload = crate::MessageRecord {
                     seq: next_seq.fetch_add(1, Ordering::SeqCst),
                     msg_type: message.msg_type,
                     timestamp: message.timestamp,
@@ -135,13 +167,21 @@ impl AppState {
                     from: message.from,
                     content: message.content,
                 };
-                match serde_json::to_vec(&payload) {
-                    Ok(body) => callback.push(body),
-                    Err(error) => {
-                        eprintln!("[wxmsg-http] 回调消息序列化失败: {error}");
+                if let Ok(mut recent) = recent_messages.lock() {
+                    if recent.len() >= RECENT_MESSAGES_CAPACITY {
+                        recent.pop_front();
                     }
+                    recent.push_back(payload.clone());
+                }
+                let Ok(body) = serde_json::to_vec(&payload) else {
+                    eprintln!("[wxmsg-http] 回调消息序列化失败");
+                    continue;
+                };
+                for callback in &callback_queues {
+                    callback.push(body.clone());
                 }
             }
+            listener_id.store(0, Ordering::SeqCst);
         });
     }
 
@@ -153,6 +193,12 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !self.injected.load(Ordering::SeqCst) {
             return Err(ApiError::conflict("尚未注入；请先调用 /inject"));
+        }
+        // 底层管道已经断开时，清理本地状态即可，不返回 500 卡死服务。
+        if !wxmsg::is_connected() {
+            self.injected.store(false, Ordering::SeqCst);
+            self.listener_id.store(0, Ordering::SeqCst);
+            return Ok(());
         }
 
         match wxmsg::unload() {
@@ -166,20 +212,51 @@ impl AppState {
                 self.listener_id.store(0, Ordering::SeqCst);
                 Err(ApiError::conflict(error))
             }
-            Err(error) => Err(ApiError::internal(error)),
+            Err(error) => {
+                if !wxmsg::is_connected() {
+                    self.injected.store(false, Ordering::SeqCst);
+                    self.listener_id.store(0, Ordering::SeqCst);
+                }
+                Err(ApiError::internal(error))
+            }
         }
     }
 
-    fn is_injected(&self) -> bool {
-        self.injected.load(Ordering::SeqCst)
+    pub(crate) fn is_injected(&self) -> bool {
+        self.injected.load(Ordering::SeqCst) && wxmsg::is_connected()
     }
 
-    fn is_listening(&self) -> bool {
+    pub(crate) fn is_listening(&self) -> bool {
         self.is_injected() && self.listener_id.load(Ordering::SeqCst) != 0
+    }
+
+    pub(crate) fn queued(&self) -> usize {
+        self.callback_queues.iter().map(|queue| queue.len()).sum()
+    }
+
+    pub(crate) fn callback_count(&self) -> usize {
+        self.callback_queues.len()
+    }
+
+    pub(crate) fn recent_messages(&self, limit: usize) -> Vec<crate::MessageRecord> {
+        let recent = match self.recent_messages.lock() {
+            Ok(recent) => recent,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let skip = recent.len().saturating_sub(limit);
+        recent.iter().skip(skip).cloned().collect()
     }
 
     fn uptime_secs(&self) -> u64 {
         self.started.elapsed().as_secs()
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        for queue in &self.callback_queues {
+            queue.shutdown();
+        }
     }
 }
 
@@ -192,11 +269,11 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/send_text", post(send_text))
         .route("/send_image", post(send_image))
         .route("/send_video", post(send_video))
-        .route("/send_xml", post(send_xml))
-        .route("/send_refer_text", post(send_refer_text))
+        .route("/listen", post(listen))
+        .route("/unlisten", post(unlisten))
         .route("/status", get(status))
         .fallback(fallback)
-        .method_not_allowed_fallback(fallback)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -209,7 +286,7 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
     } else if !is_authorized(&state, &request) {
         error_response(401, "未授权：缺少或无效的 token")
     } else if content_length_too_large(&request) {
-        error_response(400, format!("请求体超过 {} 字节限制", MAX_BODY_BYTES))
+        error_response(413, format!("请求体超过 {} 字节限制", MAX_BODY_BYTES))
     } else {
         match state.connection_limit.clone().try_acquire_owned() {
             Ok(_permit) => next.run(request).await,
@@ -286,21 +363,36 @@ async fn status(State(state): State<Arc<AppState>>) -> Response {
     ok_response(json!({
         "injected": state.is_injected(),
         "listener": state.is_listening(),
-        "queued": state
-            .callback_queue
-            .as_ref()
-            .map(|queue| queue.len())
-            .unwrap_or(0),
+        "queued": state.queued(),
+        "callbacks": state.callback_count(),
         "uptime_secs": state.uptime_secs(),
     }))
 }
 
 async fn inject(State(state): State<Arc<AppState>>) -> Response {
     let state = state.clone();
-    match tokio::task::spawn_blocking(move || state.inject()).await {
+    match tokio::task::spawn_blocking(move || state.inject_and_listen()).await {
         Ok(Ok(())) => ok_response(Value::Null),
         Ok(Err(error)) => error_response(error.status, error.message),
         Err(error) => error_response(500, format!("注入任务失败: {error}")),
+    }
+}
+
+async fn listen(State(state): State<Arc<AppState>>) -> Response {
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || state.start_listen()).await {
+        Ok(Ok(())) => ok_response(Value::Null),
+        Ok(Err(error)) => error_response(error.status, error.message),
+        Err(error) => error_response(500, format!("监听任务失败: {error}")),
+    }
+}
+
+async fn unlisten(State(state): State<Arc<AppState>>) -> Response {
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || state.stop_listen()).await {
+        Ok(Ok(())) => ok_response(Value::Null),
+        Ok(Err(error)) => error_response(error.status, error.message),
+        Err(error) => error_response(500, format!("取消监听任务失败: {error}")),
     }
 }
 
@@ -325,7 +417,10 @@ fn error_response(status: u16, message: impl Into<String>) -> Response {
 fn parse_json<T: DeserializeOwned>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
     match payload {
         Ok(Json(value)) => Ok(value),
-        Err(rejection) => Err(error_response(400, format!("请求 JSON 无效: {rejection}"))),
+        Err(rejection) => {
+            let status = rejection.status().as_u16();
+            Err(error_response(status, format!("请求 JSON 无效: {rejection}")))
+        }
     }
 }
 
@@ -345,7 +440,6 @@ fn wxmsg_error(error: String) -> Response {
         || error.contains("过长")
         || error.contains("路径")
         || error.contains("wxid")
-        || error.contains("xml")
     {
         error_response(400, error)
     } else {
@@ -447,89 +541,6 @@ async fn send_video(payload: Result<Json<SendFileBody>, JsonRejection>) -> Respo
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SendXmlBody {
-    wxid: String,
-    xml: String,
-    #[serde(default = "default_wait")]
-    wait: bool,
-}
-
-async fn send_xml(payload: Result<Json<SendXmlBody>, JsonRejection>) -> Response {
-    let body = match parse_json(payload) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    if let Err(response) = require_non_empty(&body.wxid, "wxid") {
-        return response;
-    }
-    if let Err(response) = require_non_empty(&body.xml, "xml") {
-        return response;
-    }
-    match tokio::task::spawn_blocking(move || match wxmsg::send_xml(&body.wxid, &body.xml) {
-        Ok(ticket) => finish_ticket(ticket, body.wait),
-        Err(error) => wxmsg_error(error),
-    })
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => spawn_error(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ReferMessageBody {
-    msg_type: i32,
-    timestamp: u64,
-    msg_id: u64,
-    from: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SendReferTextBody {
-    message: ReferMessageBody,
-    self_wxid: String,
-    to_wxid: String,
-    text: String,
-    #[serde(default = "default_wait")]
-    wait: bool,
-}
-
-async fn send_refer_text(payload: Result<Json<SendReferTextBody>, JsonRejection>) -> Response {
-    let body = match parse_json(payload) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    if let Err(response) = require_non_empty(&body.self_wxid, "self_wxid") {
-        return response;
-    }
-    if let Err(response) = require_non_empty(&body.to_wxid, "to_wxid") {
-        return response;
-    }
-    if let Err(response) = require_non_empty(&body.text, "text") {
-        return response;
-    }
-    match tokio::task::spawn_blocking(move || {
-        let message = wxmsg::Message {
-            msg_type: body.message.msg_type,
-            timestamp: body.message.timestamp,
-            msg_id: body.message.msg_id,
-            from: body.message.from,
-            content: body.message.content,
-        };
-        match wxmsg::send_refer_text(&message, &body.self_wxid, &body.to_wxid, &body.text) {
-            Ok(ticket) => finish_ticket(ticket, body.wait),
-            Err(error) => wxmsg_error(error),
-        }
-    })
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => spawn_error(error),
-    }
-}
-
 fn default_wait() -> bool {
     true
 }
@@ -540,6 +551,12 @@ async fn fallback(request: Request) -> Response {
     error_response(404, format!("路由不存在: {method} {uri}"))
 }
 
+async fn method_not_allowed(request: Request) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    error_response(405, format!("方法不允许: {method} {uri}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,7 +565,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app(token: Option<&str>) -> Router {
-        build_router(Arc::new(AppState::new(token.map(str::to_string), None)))
+        build_router(Arc::new(AppState::new(token.map(str::to_string), Vec::new())))
     }
 
     async fn body_json(response: Response) -> Value {
@@ -591,6 +608,7 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["data"]["listener"], false);
         assert_eq!(value["data"]["queued"], 0);
+        assert_eq!(value["data"]["callbacks"], 0);
     }
 
     #[tokio::test]
@@ -605,6 +623,41 @@ mod tests {
             .await
             .expect("请求应成功");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let value = body_json(response).await;
+        assert_eq!(value["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn wrong_method_returns_405_json() {
+        let response = test_app(None)
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::PUT)
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let value = body_json(response).await;
+        assert_eq!(value["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn oversized_content_length_returns_413_json() {
+        let response = test_app(None)
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/send_text")
+                    .header(header::CONTENT_LENGTH, (MAX_BODY_BYTES + 1).to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求应成功");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let value = body_json(response).await;
         assert_eq!(value["ok"], false);
     }
@@ -680,19 +733,8 @@ mod tests {
     }
 
     #[test]
-    fn refer_text_body_parses_nested_message() {
-        let body: SendReferTextBody = serde_json::from_str(
-            r#"{"message":{"msg_type":1,"timestamp":0,"msg_id":0,"from":"wxid_x","content":"hello"},"self_wxid":"wxid_me","to_wxid":"filehelper","text":"world","wait":true}"#,
-        )
-        .expect("JSON 应解析成功");
-        assert_eq!(body.message.from, "wxid_x");
-        assert_eq!(body.to_wxid, "filehelper");
-        assert!(body.wait);
-    }
-
-    #[test]
     fn message_payload_shape_matches_callback_api() {
-        let message = MessagePayload {
+        let message = crate::MessageRecord {
             seq: 1,
             msg_type: 1,
             timestamp: 0,

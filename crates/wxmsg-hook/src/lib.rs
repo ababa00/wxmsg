@@ -66,7 +66,6 @@ const EXPECT_VIDCTOR: &[u8] = &[0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x60];
 const OUT_TEXT: u8 = 0;
 const OUT_IMAGE: u8 = 1;
 const OUT_VIDEO: u8 = 2;
-const OUT_XML: u8 = 3;
 
 struct Message {
     id: u64,
@@ -359,21 +358,6 @@ fn poll_send_pipe(pipe: HANDLE, buffer: &mut Vec<u8>) -> bool {
                                 kind: OUT_VIDEO,
                                 wxid: message.wxid,
                                 payload: message.path,
-                                attempts: 0,
-                            });
-                        }
-                    }
-                }
-            }
-            proto::KIND_SEND_XML => {
-                if let Some(message) = proto::decode_send_xml(&payload) {
-                    if let Some(queue) = QUEUE.get() {
-                        if let Ok(mut queue) = queue.lock() {
-                            queue.push_back(Message {
-                                id: message.id,
-                                kind: OUT_XML,
-                                wxid: message.wxid,
-                                payload: message.xml,
                                 attempts: 0,
                             });
                         }
@@ -710,7 +694,6 @@ unsafe fn send_one(base: usize, message: &Message) -> bool {
         OUT_TEXT => send_text_one(base, &message.wxid, &message.payload),
         OUT_IMAGE => send_image_one(base, &message.wxid, &message.payload),
         OUT_VIDEO => send_video_one(base, &message.wxid, &message.payload),
-        OUT_XML => send_xml_one(base, &message.wxid, &message.payload),
         _ => false,
     }
 }
@@ -751,40 +734,6 @@ unsafe fn send_text_one(base: usize, wxid: &[u8], content: &[u8]) -> bool {
     *(iface.add(0x11C) as *mut i32) = 0;
     set_str(iface.add(0xB0), wxid);
     set_str(iface.add(0x758), content);
-
-    send_object(base, obj, iface, status)
-}
-
-fn appmsg_type(xml: &[u8]) -> u32 {
-    let text = String::from_utf8_lossy(xml);
-    let Some(start) = text.find("<type>") else {
-        return 0;
-    };
-    let rest = &text[start + 6..];
-    let Some(end) = rest.find("</type>") else {
-        return 0;
-    };
-    rest[..end].trim().parse().unwrap_or(0)
-}
-
-unsafe fn send_xml_one(base: usize, wxid: &[u8], xml: &[u8]) -> bool {
-    let Some((obj, status)) = alloc_message() else {
-        return false;
-    };
-    let iface = obj.add(IFACE_OFF);
-    std::ptr::write_bytes(iface, 0, 0x1000);
-    *(obj.add(0x08) as *mut u32) = 10;
-    *(obj.add(0x0C) as *mut u32) = 1;
-
-    let ctor: unsafe extern "system" fn(*mut u8) -> *mut u8 =
-        std::mem::transmute(base + CTOR_RVA);
-    ctor(iface);
-
-    *(iface.add(0x9C) as *mut u32) = 1;
-    *(iface.add(0x118) as *mut u32) = 49;
-    *(iface.add(0x11C) as *mut u32) = appmsg_type(xml);
-    set_str(iface.add(0xB0), wxid);
-    set_str(iface.add(0x758), xml);
 
     send_object(base, obj, iface, status)
 }

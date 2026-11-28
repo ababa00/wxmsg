@@ -1,5 +1,7 @@
 # appmsg / 引用回复发送逆向交接
 
+> **状态说明（当前仓库）**：`send_xml` / `send_refer_text` 的假实现已从代码、demo 与 HTTP 接口中移除；本文仅作为后续真实实现的逆向资料保留，下面提到的文件、接口与命令均为移除前的历史状态。
+
 > 目标：在 `wxmsg` 内实现
 > - `send_xml(to_wxid, xml)`
 > - `send_refer_text(message, self_wxid, to_wxid, text)`
@@ -9,7 +11,7 @@
 
 ---
 
-## 1. 当前代码状态
+## 1. 原代码状态（已移除）
 
 仓库：`C:\work\wx-channel-test\wxmsg`
 
@@ -350,7 +352,7 @@ GetCoroCtx (0x211A0)
 
 ---
 
-## 10. 当前 API 名称
+## 10. 原 API 名称（已移除）
 
 已经按千寻命名把接口改为：
 

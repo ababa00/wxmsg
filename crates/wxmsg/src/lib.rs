@@ -22,7 +22,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
@@ -109,6 +109,8 @@ struct Session {
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// 当前注入会话是否仍与 Hook DLL 保持命名管道连接。
+static CONNECTED: AtomicBool = AtomicBool::new(false);
 static NEXT_SEND_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 static LISTENERS: Mutex<Vec<ListenerEntry>> = Mutex::new(Vec::new());
@@ -116,12 +118,29 @@ static LISTENERS: Mutex<Vec<ListenerEntry>> = Mutex::new(Vec::new());
 const LISTENER_QUEUE: usize = 1024;
 const PIPE_BUFFER: u32 = 64 * 1024;
 
+/// 当前注入会话是否仍与 Hook DLL 保持连接。
+pub fn is_connected() -> bool {
+    CONNECTED.load(Ordering::SeqCst)
+}
+
 /// 注入 Hook DLL，等待 READY 后返回。
 pub fn inject() -> Result<()> {
     let mut session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
     if session.is_some() {
-        return Err("已经注入；请先调用 unload()".to_string());
+        if CONNECTED.load(Ordering::SeqCst) {
+            return Err("已经注入；请先调用 unload()".to_string());
+        }
+        // 上次注入的管道已经断开：丢弃旧 session，允许重新注入。
+        if let Some(stale) = session.take() {
+            if let Ok(mut listeners) = LISTENERS.lock() {
+                listeners.clear();
+            }
+            let temp_dir = stale.temp_dir.clone();
+            drop(stale);
+            let _ = fs::remove_dir_all(temp_dir);
+        }
     }
+    CONNECTED.store(false, Ordering::SeqCst);
 
     let (pid, working_set) = find_weixin_pid()
         .ok_or_else(|| "没有找到 Weixin.exe 主进程，请先启动并登录微信".to_string())?;
@@ -189,6 +208,7 @@ pub fn inject() -> Result<()> {
         stopped_rx: Some(stopped_rx),
         temp_dir,
     });
+    CONNECTED.store(true, Ordering::SeqCst);
     println!("[wxmsg] hook 已就绪");
     Ok(())
 }
@@ -238,70 +258,6 @@ pub fn send_video<P: AsRef<Path>>(wxid: &str, path: P) -> Result<SendTicket> {
             path: path.into_bytes(),
         })
     })
-}
-
-/// 发送原始 appmsg XML。小程序卡片、网页卡片、文件等都由调用方构造对应 XML。
-///
-/// 注意：4.2.0.53 的 appmsg/引用回复不走 DoSend，当前底层发送入口尚未接通，
-/// 调用会返回 `status0=0x00`。
-pub fn send_xml(wxid: &str, xml: &str) -> Result<SendTicket> {
-    validate_wxid(wxid)?;
-    if xml.trim().is_empty() {
-        return Err("xml 不能为空".to_string());
-    }
-    if xml.len() > 1_000_000 {
-        return Err("xml 过长".to_string());
-    }
-    enqueue(move |id| {
-        proto::encode_send_xml(&proto::SendXmlMessage {
-            id,
-            wxid: wxid.as_bytes().to_vec(),
-            xml: xml.as_bytes().to_vec(),
-        })
-    })
-}
-
-/// 引用回复文本。`self_wxid` 填当前登录微信 wxid，`to_wxid` 是聊天对象/群 id。
-///
-/// 引用信息取自监听到的 `Message`：msg_id、from、content。
-pub fn send_refer_text(
-    message: &Message,
-    self_wxid: &str,
-    to_wxid: &str,
-    text: &str,
-) -> Result<SendTicket> {
-    validate_wxid(self_wxid)?;
-    validate_wxid(to_wxid)?;
-    if text.trim().is_empty() {
-        return Err("回复内容不能为空".to_string());
-    }
-    let fromusr = if to_wxid.ends_with("@chatroom") {
-        to_wxid
-    } else {
-        message.from.as_str()
-    };
-    let msgsource = "<msgsource><alnode><fr>1</fr></alnode></msgsource>";
-    let xml = format!(
-        "<msg><appmsg appid=\"\" sdkver=\"0\"><title>{}</title><des></des><action></action><type>57</type><showtype>0</showtype><soundtype>0</soundtype><mediatagname></mediatagname><messageext></messageext><messageaction></messageaction><content></content><contentattr>0</contentattr><url></url><lowurl></lowurl><dataurl></dataurl><lowdataurl></lowdataurl><songalbumurl></songalbumurl><songlyric></songlyric><template_id></template_id><appattach><totallen>0</totallen><attachid></attachid><emoticonmd5></emoticonmd5><fileext></fileext><aeskey></aeskey></appattach><extinfo></extinfo><sourceusername></sourceusername><sourcedisplayname></sourcedisplayname><thumburl></thumburl><md5></md5><statextstr></statextstr><refermsg><content>{}</content><createtime>{}</createtime><displayname></displayname><fromusr>{}</fromusr><svrid>{}</svrid><msgsource>{}</msgsource><type>1</type><chatusr>{}</chatusr></refermsg></appmsg><fromusername>{}</fromusername><appinfo><version>0</version><appname></appname><isforceupdate>0</isforceupdate></appinfo></msg>",
-        xml_escape(text),
-        xml_escape(&message.content),
-        message.timestamp,
-        xml_escape(fromusr),
-        message.msg_id,
-        xml_escape(msgsource),
-        xml_escape(&message.from),
-        xml_escape(self_wxid)
-    );
-    send_xml(to_wxid, &xml)
-}
-
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 
 fn checked_local_path<'a>(path: &'a Path, kind: &str) -> Result<&'a str> {
@@ -416,9 +372,24 @@ pub fn off_msg(id: ListenerId) {
 /// 等待 pending ACK，发送 STOP，等待 DLL 恢复 Hook 并卸载。
 pub fn unload() -> Result<()> {
     let mut session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
-    let current = session
-        .as_ref()
-        .ok_or_else(|| "尚未注入；请先调用 inject()".to_string())?;
+    if session.is_none() {
+        return Err("尚未注入；请先调用 inject()".to_string());
+    }
+
+    // 管道已经断开时不能发送 STOP，直接清理本地会话即可。
+    if !CONNECTED.load(Ordering::SeqCst) {
+        if let Ok(mut listeners) = LISTENERS.lock() {
+            listeners.clear();
+        }
+        let stale = session.take().unwrap();
+        let temp_dir = stale.temp_dir.clone();
+        drop(stale);
+        let _ = fs::remove_dir_all(temp_dir);
+        println!("[wxmsg] hook 已断开，已清理会话");
+        return Ok(());
+    }
+
+    let current = session.as_ref().unwrap();
 
     // 已经发出的消息给 2 秒收 ACK；没 wait 的 ticket 也在这时完成。
     let pending = current.pending.clone();
@@ -435,6 +406,7 @@ pub fn unload() -> Result<()> {
     }
 
     if current.send_tx.send(proto::encode_stop()).is_err() {
+        CONNECTED.store(false, Ordering::SeqCst);
         return Err("命名管道已断开".to_string());
     }
 
@@ -459,6 +431,7 @@ pub fn unload() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    CONNECTED.store(false, Ordering::SeqCst);
     println!("[wxmsg] hook 已卸载");
     Ok(())
 }
@@ -513,6 +486,7 @@ fn pipe_reader(
     pending: Arc<Mutex<HashMap<u64, Sender<Ack>>>>,
 ) {
     if !connect_pipe(server) {
+        CONNECTED.store(false, Ordering::SeqCst);
         let _ = ready_tx.send(Err("宿主连接命名管道失败".to_string()));
         unsafe { CloseHandle(server as _) };
         return;
@@ -547,6 +521,7 @@ fn pipe_reader(
                     }
                 }
                 proto::KIND_ERROR => {
+                    CONNECTED.store(false, Ordering::SeqCst);
                     let _ = ready_tx.send(Err(proto::decode_error(&payload)));
                 }
                 proto::KIND_RECV => {
@@ -575,6 +550,7 @@ fn pipe_reader(
                     }
                 }
                 proto::KIND_STOPPED => {
+                    CONNECTED.store(false, Ordering::SeqCst);
                     let _ = stopped_tx.send(());
                 }
                 _ => {}
@@ -582,6 +558,7 @@ fn pipe_reader(
         }
     }
 
+    CONNECTED.store(false, Ordering::SeqCst);
     if !ready_sent {
         let _ = ready_tx.send(Err("Hook 就绪前命名管道断开".to_string()));
     }

@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ const CALLBACK_QUEUE_CAPACITY: usize = 4096;
 #[derive(Clone)]
 pub struct CallbackQueue {
     shared: Arc<(Mutex<VecDeque<Vec<u8>>>, Condvar)>,
+    stopped: Arc<AtomicBool>,
     capacity: usize,
 }
 
@@ -26,6 +28,7 @@ impl CallbackQueue {
     pub fn new(capacity: usize) -> Self {
         Self {
             shared: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
+            stopped: Arc::new(AtomicBool::new(false)),
             capacity,
         }
     }
@@ -34,6 +37,9 @@ impl CallbackQueue {
     pub fn push(&self, body: Vec<u8>) {
         let (lock, condvar) = &*self.shared;
         let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         let mut dropped = false;
         while queue.len() >= self.capacity {
             queue.pop_front();
@@ -49,17 +55,27 @@ impl CallbackQueue {
         }
     }
 
-    fn pop(&self) -> Vec<u8> {
+    fn pop(&self) -> Option<Vec<u8>> {
         let (lock, condvar) = &*self.shared;
         let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                return None;
+            }
             if let Some(body) = queue.pop_front() {
-                return body;
+                return Some(body);
             }
             queue = condvar
                 .wait(queue)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    /// 通知后台线程退出；队列里未发送的消息不再投递。
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let (_, condvar) = &*self.shared;
+        condvar.notify_all();
     }
 
     /// 当前等待发送的回调条数。
@@ -75,9 +91,10 @@ impl CallbackQueue {
 pub fn start_worker(url: String) -> Arc<CallbackQueue> {
     let queue = Arc::new(CallbackQueue::new(CALLBACK_QUEUE_CAPACITY));
     let worker_queue = queue.clone();
-    std::thread::spawn(move || loop {
-        let body = worker_queue.pop();
-        post_json_with_retry(&url, &body);
+    std::thread::spawn(move || {
+        while let Some(body) = worker_queue.pop() {
+            post_json_with_retry(&url, &body);
+        }
     });
     queue
 }
@@ -104,7 +121,7 @@ fn post_json_with_retry(url: &str, body: &[u8]) {
 
 fn post_json_once(url: &str, body: &[u8]) -> Result<u16, String> {
     let target = parse_http_url(url)?;
-    let address = format!("{}:{}", target.host, target.port);
+    let address = target.authority();
     let socket_address = address
         .to_socket_addrs()
         .map_err(|error| format!("解析回调地址 {address} 失败: {error}"))?
@@ -115,11 +132,7 @@ fn post_json_once(url: &str, body: &[u8]) -> Result<u16, String> {
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
 
-    let host_header = if target.port == 80 {
-        target.host.clone()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
+    let host_header = target.host_header();
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         target.path,
@@ -159,17 +172,48 @@ struct HttpTarget {
     path: String,
 }
 
+impl HttpTarget {
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn host_header(&self) -> String {
+        if self.host.contains(':') {
+            if self.port == 80 {
+                format!("[{}]", self.host)
+            } else {
+                format!("[{}]:{}", self.host, self.port)
+            }
+        } else if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 fn parse_http_url(url: &str) -> Result<HttpTarget, String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| "回调地址只支持 http://".to_string())?;
-    let (authority, path) = match rest.find('/') {
+    let (authority, suffix) = match rest.find(|character| character == '/' || character == '?') {
         Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
+        None => (rest, ""),
     };
     if authority.is_empty() {
         return Err("回调地址缺少主机名".to_string());
     }
+    let path = if suffix.starts_with('/') {
+        suffix.to_string()
+    } else if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else {
+        "/".to_string()
+    };
 
     let (host, port) = if let Some(value) = authority.strip_prefix('[') {
         let (host, tail) = value
@@ -195,11 +239,12 @@ fn parse_http_url(url: &str) -> Result<HttpTarget, String> {
     if host.is_empty() {
         return Err("回调地址缺少主机名".to_string());
     }
-    Ok(HttpTarget {
-        host,
-        port,
-        path: path.to_string(),
-    })
+    Ok(HttpTarget { host, port, path })
+}
+
+/// 启动前校验回调地址，避免服务启动后才在每条消息上重复失败。
+pub(crate) fn validate_http_url(url: &str) -> Result<(), String> {
+    parse_http_url(url).map(|_| ())
 }
 
 fn parse_port(value: &str) -> Result<u16, String> {
@@ -238,6 +283,16 @@ mod tests {
         let target = parse_http_url("http://[::1]:9000/msg").expect("URL 应解析成功");
         assert_eq!(target.host, "::1");
         assert_eq!(target.port, 9000);
+        assert_eq!(target.authority(), "[::1]:9000");
+        assert_eq!(target.host_header(), "[::1]:9000");
+    }
+
+    #[test]
+    fn parses_query_without_explicit_path() {
+        let target = parse_http_url("http://127.0.0.1:8080?x=1").expect("URL 应解析成功");
+        assert_eq!(target.host, "127.0.0.1");
+        assert_eq!(target.port, 8080);
+        assert_eq!(target.path, "/?x=1");
     }
 
     #[test]
@@ -246,8 +301,19 @@ mod tests {
         queue.push(b"one".to_vec());
         queue.push(b"two".to_vec());
         queue.push(b"three".to_vec());
-        assert_eq!(queue.pop(), b"two".to_vec());
-        assert_eq!(queue.pop(), b"three".to_vec());
+        assert_eq!(queue.pop(), Some(b"two".to_vec()));
+        assert_eq!(queue.pop(), Some(b"three".to_vec()));
+    }
+
+    #[test]
+    fn callback_queues_are_independent() {
+        let first = CallbackQueue::new(1);
+        let second = CallbackQueue::new(1);
+        first.push(b"first-a".to_vec());
+        second.push(b"second-a".to_vec());
+        first.push(b"first-b".to_vec());
+        assert_eq!(first.pop(), Some(b"first-b".to_vec()));
+        assert_eq!(second.pop(), Some(b"second-a".to_vec()));
     }
 
     #[test]

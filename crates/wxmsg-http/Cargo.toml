@@ -7,10 +7,6 @@ edition.workspace = true
 name = "wxmsg_http"
 path = "src/lib.rs"
 
-[[bin]]
-name = "wxmsg-http"
-path = "src/main.rs"
-
 [dependencies]
 wxmsg = { path = "../wxmsg" }
 axum = "0.8"

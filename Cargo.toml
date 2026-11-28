@@ -6,7 +6,9 @@ members = [
     "crates/wxmsg-proto",
     "crates/wxmsg-demo",
     "crates/wxmsg-http",
+    "crates/wxmsg-gui",
 ]
+default-members = ["crates/wxmsg-gui"]
 
 [workspace.package]
 version = "0.1.0"

@@ -24,6 +24,65 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CONNECTIONS: usize = 64;
 /// GUI 最近消息缓冲上限。
 const RECENT_MESSAGES_CAPACITY: usize = 1000;
+/// 运行时事件日志环形缓冲上限。
+const EVENT_LOG_CAPACITY: usize = 800;
+
+/// 运行时事件日志（环形缓冲），记录服务/回调/收发事件，供 GUI「运行日志」展示。
+pub(crate) type EventLog = Arc<Mutex<VecDeque<String>>>;
+
+/// 创建空的事件日志。
+pub(crate) fn new_event_log() -> EventLog {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+/// 追加一条运行时事件，时间戳为本地 HH:MM:SS（固定 UTC+8，中国无夏令时）。
+pub(crate) fn record_event(log: &EventLog, kind: &str, text: impl AsRef<str>) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+        + 8 * 3600;
+    let line = format!(
+        "{:02}:{:02}:{:02} [{}] {}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60,
+        kind,
+        text.as_ref()
+    );
+    if let Ok(mut queue) = log.lock() {
+        if queue.len() >= EVENT_LOG_CAPACITY {
+            queue.pop_front();
+        }
+        queue.push_back(line);
+    }
+}
+
+/// 消息类型标签（wxmsg 标准 msg_type），用于日志显示。
+fn kind_label(msg_type: i32) -> &'static str {
+    match msg_type {
+        1 => "文本",
+        3 => "图片",
+        34 => "语音",
+        43 => "视频",
+        42 => "名片",
+        47 => "表情",
+        49 => "链接/文件",
+        _ => "其它",
+    }
+}
+
+/// 截断过长文本，避免日志被巨长内容刷屏。
+fn clip(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max).collect();
+    out.push('…');
+    out
+}
 
 /// 服务全局状态。
 pub(crate) struct AppState {
@@ -31,12 +90,20 @@ pub(crate) struct AppState {
     injected: AtomicBool,
     listener_id: Arc<AtomicU64>,
     next_seq: Arc<AtomicU64>,
-    token: Option<String>,
-    callback_queues: Vec<Arc<CallbackQueue>>,
+    token: Arc<std::sync::RwLock<Option<String>>>,
+    /// 回调队列与地址支持运行时热更新（改配置后无需重启服务）。
+    callbacks: Arc<Mutex<CallbackSet>>,
+    /// 运行时事件日志：服务/回调/收发事件，供 GUI「运行日志」展示。
+    events: EventLog,
     recent_messages: Arc<Mutex<VecDeque<crate::MessageRecord>>>,
     connection_limit: Arc<tokio::sync::Semaphore>,
     inject_lock: Mutex<()>,
     listen_lock: Mutex<()>,
+}
+
+/// 一组「URL → 队列」的配对，整体可替换。
+pub(crate) struct CallbackSet {
+    entries: Vec<(String, Arc<CallbackQueue>)>,
 }
 
 /// 带 HTTP 状态码的业务错误。
@@ -63,22 +130,90 @@ impl ApiError {
 
 impl AppState {
     pub(crate) fn new(token: Option<String>, callback_urls: Vec<String>) -> Self {
-        let callback_queues = callback_urls
-            .into_iter()
-            .map(crate::callback::start_worker)
+        let events = new_event_log();
+        let entries = callback_urls
+            .iter()
+            .cloned()
+            .map(|url| {
+                let queue = crate::callback::start_worker(url.clone(), events.clone());
+                (url, queue)
+            })
             .collect();
         Self {
             started: Instant::now(),
             injected: AtomicBool::new(false),
             listener_id: Arc::new(AtomicU64::new(0)),
             next_seq: Arc::new(AtomicU64::new(1)),
-            token,
-            callback_queues,
+            token: Arc::new(std::sync::RwLock::new(token)),
+            callbacks: Arc::new(Mutex::new(CallbackSet { entries })),
+            events,
             recent_messages: Arc::new(Mutex::new(VecDeque::new())),
             connection_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             inject_lock: Mutex::new(()),
             listen_lock: Mutex::new(()),
         }
+    }
+
+    /// 追加一条运行时事件到共享日志。
+    pub(crate) fn record(&self, kind: &str, text: impl AsRef<str>) {
+        record_event(&self.events, kind, text);
+    }
+
+    /// 取当前事件日志快照（全量副本）。
+    pub(crate) fn events_snapshot(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 运行时热更新回调地址列表（改配置后无需重启服务）。
+    ///
+    /// 未变化的地址沿用原队列（不清空其缓冲），新增的建新队列，移除的关闭旧队列。
+    pub(crate) fn update_callback_urls(&self, urls: Vec<String>) -> Result<(), String> {
+        for url in &urls {
+            crate::callback::validate_http_url(url)?;
+        }
+
+        let mut guard = match self.callbacks.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let old = std::mem::replace(&mut guard.entries, Vec::new());
+        let mut reused: Vec<(String, Arc<CallbackQueue>)> = Vec::new();
+        let mut new_entries: Vec<(String, Arc<CallbackQueue>)> = Vec::new();
+
+        let summary = urls.join(", ");
+        for url in urls {
+            if let Some(pos) = old.iter().position(|(u, _)| u == &url) {
+                let queue = old[pos].1.clone();
+                reused.push((url.clone(), queue.clone()));
+                new_entries.push((url, queue));
+            } else {
+                let queue = crate::callback::start_worker(url.clone(), self.events.clone());
+                new_entries.push((url, queue));
+            }
+        }
+
+        // 关闭被移除的队列
+        for (url, queue) in old {
+            if !reused.iter().any(|(u, _)| u == &url) {
+                queue.shutdown();
+            }
+        }
+        let count = new_entries.len();
+        guard.entries = new_entries;
+        drop(guard);
+        if count == 0 {
+            record_event(&self.events, "回调", "回调地址已清空");
+        } else {
+            record_event(
+                &self.events,
+                "回调",
+                format!("回调地址 {count} 个: {summary}"),
+            );
+        }
+        Ok(())
     }
 
     /// 仅注入 Hook，不注册消息订阅。重复注入返回 409。
@@ -153,7 +288,8 @@ impl AppState {
 
     /// 唯一的消息消费线程：只做回调队列投递，不做网络 I/O。
     fn start_message_pump(&self, subscription: wxmsg::Subscription) {
-        let callback_queues = self.callback_queues.clone();
+        let callbacks = self.callbacks.clone();
+        let events = self.events.clone();
         let recent_messages = self.recent_messages.clone();
         let next_seq = self.next_seq.clone();
         let listener_id = self.listener_id.clone();
@@ -167,6 +303,18 @@ impl AppState {
                     from: message.from,
                     content: message.content,
                 };
+                // 记录「收到」事件：类型 + 来源 + 内容摘要
+                record_event(
+                    &events,
+                    "收到",
+                    format!(
+                        "{} #{} 来自 {}: {}",
+                        kind_label(payload.msg_type),
+                        payload.seq,
+                        clip(&payload.from, 32),
+                        clip(&payload.content, 60)
+                    ),
+                );
                 if let Ok(mut recent) = recent_messages.lock() {
                     if recent.len() >= RECENT_MESSAGES_CAPACITY {
                         recent.pop_front();
@@ -177,8 +325,11 @@ impl AppState {
                     eprintln!("[wxmsg-http] 回调消息序列化失败");
                     continue;
                 };
-                for callback in &callback_queues {
-                    callback.push(body.clone());
+                // 每轮重新读队列列表，热更新后立即生效
+                if let Ok(guard) = callbacks.lock() {
+                    for (_, callback) in &guard.entries {
+                        callback.push(body.clone());
+                    }
                 }
             }
             listener_id.store(0, Ordering::SeqCst);
@@ -231,11 +382,44 @@ impl AppState {
     }
 
     pub(crate) fn queued(&self) -> usize {
-        self.callback_queues.iter().map(|queue| queue.len()).sum()
+        let guard = match self.callbacks.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.entries.iter().map(|(_, queue)| queue.len()).sum()
     }
 
     pub(crate) fn callback_count(&self) -> usize {
-        self.callback_queues.len()
+        let guard = match self.callbacks.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.entries.len()
+    }
+
+    /// 当前启用的回调地址列表，供 GUI 展示。
+    pub(crate) fn callback_urls(&self) -> Vec<String> {
+        let guard = match self.callbacks.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.entries.iter().map(|(url, _)| url.clone()).collect()
+    }
+
+    /// 运行时热更新 token（改配置后立即生效，无需重启服务）。
+    pub(crate) fn update_token(&self, token: Option<String>) {
+        let enabled = token.is_some();
+        let mut guard = match self.token.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = token;
+        drop(guard);
+        if enabled {
+            record_event(&self.events, "鉴权", "token 已更新（已启用鉴权）");
+        } else {
+            record_event(&self.events, "鉴权", "token 已清除（无鉴权）");
+        }
     }
 
     pub(crate) fn recent_messages(&self, limit: usize) -> Vec<crate::MessageRecord> {
@@ -254,8 +438,10 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        for queue in &self.callback_queues {
-            queue.shutdown();
+        if let Ok(guard) = self.callbacks.lock() {
+            for (_, queue) in &guard.entries {
+                queue.shutdown();
+            }
         }
     }
 }
@@ -271,7 +457,6 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/send_video", post(send_video))
         .route("/listen", post(listen))
         .route("/unlisten", post(unlisten))
-        .route("/status", get(status))
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -319,7 +504,11 @@ fn apply_common_headers(response: &mut Response) {
 }
 
 fn is_authorized(state: &AppState, request: &Request) -> bool {
-    let Some(expected) = state.token.as_deref() else {
+    let guard = match state.token.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(expected) = guard.as_deref() else {
         return true;
     };
     if let Some(value) = request.headers().get(header::AUTHORIZATION) {
@@ -354,13 +543,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     ok_response(json!({
         "service": "wxmsg-http",
         "version": env!("CARGO_PKG_VERSION"),
-        "injected": state.is_injected(),
-        "uptime_secs": state.uptime_secs(),
-    }))
-}
-
-async fn status(State(state): State<Arc<AppState>>) -> Response {
-    ok_response(json!({
         "injected": state.is_injected(),
         "listener": state.is_listening(),
         "queued": state.queued(),
@@ -473,7 +655,10 @@ struct SendTextBody {
     wait: bool,
 }
 
-async fn send_text(payload: Result<Json<SendTextBody>, JsonRejection>) -> Response {
+async fn send_text(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<SendTextBody>, JsonRejection>,
+) -> Response {
     let body = match parse_json(payload) {
         Ok(body) => body,
         Err(response) => return response,
@@ -481,6 +666,15 @@ async fn send_text(payload: Result<Json<SendTextBody>, JsonRejection>) -> Respon
     if let Err(response) = require_non_empty(&body.wxid, "wxid") {
         return response;
     }
+    record_event(
+        &state.events,
+        "发送",
+        format!(
+            "文本 → {}: {}",
+            clip(&body.wxid, 32),
+            clip(&body.content, 60)
+        ),
+    );
     match tokio::task::spawn_blocking(move || match wxmsg::send_text(&body.wxid, &body.content) {
         Ok(ticket) => finish_ticket(ticket, body.wait),
         Err(error) => wxmsg_error(error),
@@ -500,7 +694,10 @@ struct SendFileBody {
     wait: bool,
 }
 
-async fn send_image(payload: Result<Json<SendFileBody>, JsonRejection>) -> Response {
+async fn send_image(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<SendFileBody>, JsonRejection>,
+) -> Response {
     let body = match parse_json(payload) {
         Ok(body) => body,
         Err(response) => return response,
@@ -511,6 +708,11 @@ async fn send_image(payload: Result<Json<SendFileBody>, JsonRejection>) -> Respo
     if let Err(response) = require_non_empty(&body.path, "path") {
         return response;
     }
+    record_event(
+        &state.events,
+        "发送",
+        format!("图片 → {}: {}", clip(&body.wxid, 32), clip(&body.path, 60)),
+    );
     match tokio::task::spawn_blocking(move || match wxmsg::send_image(&body.wxid, &body.path) {
         Ok(ticket) => finish_ticket(ticket, body.wait),
         Err(error) => wxmsg_error(error),
@@ -522,7 +724,10 @@ async fn send_image(payload: Result<Json<SendFileBody>, JsonRejection>) -> Respo
     }
 }
 
-async fn send_video(payload: Result<Json<SendFileBody>, JsonRejection>) -> Response {
+async fn send_video(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<SendFileBody>, JsonRejection>,
+) -> Response {
     let body = match parse_json(payload) {
         Ok(body) => body,
         Err(response) => return response,
@@ -533,6 +738,11 @@ async fn send_video(payload: Result<Json<SendFileBody>, JsonRejection>) -> Respo
     if let Err(response) = require_non_empty(&body.path, "path") {
         return response;
     }
+    record_event(
+        &state.events,
+        "发送",
+        format!("视频 → {}: {}", clip(&body.wxid, 32), clip(&body.path, 60)),
+    );
     match tokio::task::spawn_blocking(move || match wxmsg::send_video(&body.wxid, &body.path) {
         Ok(ticket) => finish_ticket(ticket, body.wait),
         Err(error) => wxmsg_error(error),
@@ -597,21 +807,6 @@ mod tests {
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["service"], "wxmsg-http");
         assert_eq!(value["data"]["injected"], false);
-    }
-
-    #[tokio::test]
-    async fn status_reports_flags() {
-        let response = test_app(None)
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("请求应成功");
-        assert_eq!(response.status(), StatusCode::OK);
-        let value = body_json(response).await;
         assert_eq!(value["data"]["listener"], false);
         assert_eq!(value["data"]["queued"], 0);
         assert_eq!(value["data"]["callbacks"], 0);
@@ -760,5 +955,60 @@ mod tests {
                 "content": "hello"
             })
         );
+    }
+
+    #[test]
+    fn update_callback_urls_hot_swaps_entries() {
+        let state = AppState::new(
+            None,
+            vec![
+                "http://127.0.0.1:1/a".to_string(),
+                "http://127.0.0.1:1/b".to_string(),
+            ],
+        );
+        assert_eq!(state.callback_count(), 2);
+        assert_eq!(state.callback_urls().len(), 2);
+
+        // 换成 1 个新地址
+        state
+            .update_callback_urls(vec!["http://127.0.0.1:1/c".to_string()])
+            .expect("合法回调地址应更新成功");
+        assert_eq!(state.callback_count(), 1, "热更新后数量应为 1");
+        assert_eq!(
+            state.callback_urls(),
+            vec!["http://127.0.0.1:1/c".to_string()]
+        );
+
+        // 增加到 3 个
+        state
+            .update_callback_urls(vec![
+                "http://127.0.0.1:1/c".to_string(),
+                "http://127.0.0.1:1/d".to_string(),
+                "http://127.0.0.1:1/e".to_string(),
+            ])
+            .expect("合法回调地址应更新成功");
+        assert_eq!(state.callback_count(), 3, "热更新后数量应为 3");
+    }
+
+    #[test]
+    fn update_callback_urls_rejects_invalid_url_without_changing_entries() {
+        let state = AppState::new(None, vec!["http://127.0.0.1:1/a".to_string()]);
+        let result = state.update_callback_urls(vec!["https://127.0.0.1/b".to_string()]);
+        assert!(result.is_err(), "https 回调地址应被拒绝");
+        assert_eq!(
+            state.callback_urls(),
+            vec!["http://127.0.0.1:1/a".to_string()],
+            "失败时不应替换已有回调"
+        );
+    }
+
+    #[test]
+    fn update_token_hot_swaps_without_restart() {
+        let state = AppState::new(Some("old".to_string()), Vec::new());
+        assert_eq!(state.token.read().unwrap().as_deref(), Some("old"));
+        state.update_token(Some("new".to_string()));
+        assert_eq!(state.token.read().unwrap().as_deref(), Some("new"));
+        state.update_token(None);
+        assert!(state.token.read().unwrap().is_none());
     }
 }

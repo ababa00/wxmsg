@@ -13,6 +13,8 @@ serde_json = "1"
 tao = "0.38"
 toml = "0.8"
 wry = "0.58"
-
-[target.'cfg(windows)'.dependencies]
+png = "0.17"
 wxmsg-http = { path = "../wxmsg-http" }
+
+[build-dependencies]
+winresource = "0.1"

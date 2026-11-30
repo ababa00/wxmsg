@@ -14,6 +14,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+/// 校验回调地址；当前只接受 `http://`。
+pub fn validate_callback_url(url: &str) -> Result<(), String> {
+    callback::validate_http_url(url)
+}
+
 /// HTTP 服务运行参数。
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -91,6 +96,31 @@ impl Service {
     pub fn recent_messages(&self, limit: usize) -> Vec<MessageRecord> {
         self.state.recent_messages(limit)
     }
+
+    /// 当前启用的回调地址列表，供 GUI 概览页展示。
+    pub fn callback_urls(&self) -> Vec<String> {
+        self.state.callback_urls()
+    }
+
+    /// 运行时热更新回调地址列表（改配置后无需重启服务）。
+    pub fn update_callbacks(&self, urls: Vec<String>) -> Result<(), String> {
+        self.state.update_callback_urls(urls)
+    }
+
+    /// 运行时热更新 token（改配置后无需重启服务）。
+    pub fn update_token(&self, token: Option<String>) {
+        self.state.update_token(token);
+    }
+
+    /// 追加一条运行日志（供 GUI 把自己的操作也汇入统一日志流）。
+    pub fn log_event(&self, kind: &str, text: impl AsRef<str>) {
+        self.state.record(kind, text);
+    }
+
+    /// 取运行时事件日志快照（服务/回调/收发事件）。
+    pub fn events(&self) -> Vec<String> {
+        self.state.events_snapshot()
+    }
 }
 
 /// 已启动的 HTTP 服务。停止或 drop 时会关闭监听线程。
@@ -108,7 +138,7 @@ impl HttpServer {
             .callback_urls
             .iter()
             .map(|url| {
-                callback::validate_http_url(url)?;
+                validate_callback_url(url)?;
                 Ok::<String, String>(url.clone())
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -136,6 +166,17 @@ impl HttpServer {
                             .local_addr()
                             .map_err(|error| format!("读取监听地址失败: {error}"))?;
                         let state = Arc::new(server::AppState::new(token, callback_urls));
+                        // 记录服务启动与回调配置，便于 GUI「运行日志」展示
+                        state.record("服务", format!("HTTP 服务监听 http://{addr}"));
+                        let urls = state.callback_urls();
+                        if urls.is_empty() {
+                            state.record("回调", "未配置回调地址");
+                        } else {
+                            state.record(
+                                "回调",
+                                format!("回调地址 {} 个: {}", urls.len(), urls.join(", ")),
+                            );
+                        }
                         let _ = ready_tx.send(Ok((addr, state.clone())));
                         axum::serve(listener, server::build_router(state))
                             .with_graceful_shutdown(async move {

@@ -64,8 +64,12 @@ pub struct Message {
     pub msg_type: i32,
     pub timestamp: u64,
     pub msg_id: u64,
+    /// 会话 id（群 id / wxid）。
     pub from: String,
+    /// 消息内容（群消息已剥离发送者前缀）。
     pub content: String,
+    /// 实际发送者 wxid（群消息的发言人）。
+    pub sender: String,
 }
 
 /// 发送票据。不调用 `wait()` 就是 fire-and-forget；调用后等待这条消息的 ACK。
@@ -281,6 +285,24 @@ fn validate_wxid(wxid: &str) -> Result<()> {
         return Err("wxid 不能为空或包含换行".to_string());
     }
     Ok(())
+}
+
+/// 告知 Hook 本账号自己的 wxid，用于把「自己发出的私聊/群消息」归一成正确会话。
+///
+/// 不等待 ACK；必须在 `inject()` 成功、管道连接后调用。
+pub fn set_self_wxid(wxid: &str) -> Result<()> {
+    let trimmed = wxid.trim();
+    if trimmed.is_empty() {
+        return Err("self wxid 不能为空".to_string());
+    }
+    let session = SESSION.lock().map_err(|_| "session 锁异常".to_string())?;
+    let session = session
+        .as_ref()
+        .ok_or_else(|| "尚未注入；请先调用 inject()".to_string())?;
+    session
+        .send_tx
+        .send(proto::encode_set_self(trimmed))
+        .map_err(|_| "命名管道写入失败".to_string())
 }
 
 fn enqueue<F>(build_frame: F) -> Result<SendTicket>
@@ -532,6 +554,7 @@ fn pipe_reader(
                             msg_id: message.msg_id,
                             from: String::from_utf8_lossy(&message.from).into_owned(),
                             content: String::from_utf8_lossy(&message.content).into_owned(),
+                            sender: String::from_utf8_lossy(&message.sender).into_owned(),
                         });
                     }
                 }

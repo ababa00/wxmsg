@@ -7,6 +7,8 @@ pub const KIND_SEND: u8 = 1;
 pub const KIND_STOP: u8 = 2;
 pub const KIND_SEND_IMAGE: u8 = 3;
 pub const KIND_SEND_VIDEO: u8 = 4;
+/// 宿主 -> DLL：告知本账号自己的 wxid（用于归一私聊会话）。
+pub const KIND_SET_SELF: u8 = 5;
 pub const KIND_READY: u8 = 10;
 pub const KIND_ERROR: u8 = 11;
 pub const KIND_RECV: u8 = 12;
@@ -69,8 +71,12 @@ pub struct RecvMessage {
     pub msg_type: i32,
     pub timestamp: u64,
     pub msg_id: u64,
+    /// 会话 id（群 id / wxid）。
     pub from: Vec<u8>,
+    /// 消息内容（群消息已剥离发送者前缀）。
     pub content: Vec<u8>,
+    /// 实际发送者 wxid（群消息的发言人；私聊时与 from 一致或为自己）。
+    pub sender: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,15 +156,18 @@ pub fn decode_send_video(payload: &[u8]) -> Option<SendVideoMessage> {
 }
 
 pub fn encode_recv(message: &RecvMessage) -> Vec<u8> {
-    let mut payload =
-        Vec::with_capacity(4 + 8 + 8 + 4 + 4 + message.from.len() + message.content.len());
+    let mut payload = Vec::with_capacity(
+        4 + 8 + 8 + 4 + 4 + 4 + message.from.len() + message.content.len() + message.sender.len(),
+    );
     put_u32(&mut payload, message.msg_type as u32);
     put_u64(&mut payload, message.timestamp);
     put_u64(&mut payload, message.msg_id);
     put_u32(&mut payload, message.from.len() as u32);
     put_u32(&mut payload, message.content.len() as u32);
+    put_u32(&mut payload, message.sender.len() as u32);
     payload.extend_from_slice(&message.from);
     payload.extend_from_slice(&message.content);
+    payload.extend_from_slice(&message.sender);
     encode_frame(KIND_RECV, &payload)
 }
 
@@ -169,17 +178,20 @@ pub fn decode_recv(payload: &[u8]) -> Option<RecvMessage> {
     let msg_id = reader.u64()?;
     let from_len = reader.u32()? as usize;
     let content_len = reader.u32()? as usize;
-    if from_len > 1_000_000 || content_len > 1_000_000 {
+    let sender_len = reader.u32()? as usize;
+    if from_len > 1_000_000 || content_len > 1_000_000 || sender_len > 1_000_000 {
         return None;
     }
     let from = reader.bytes(from_len)?.to_vec();
     let content = reader.bytes(content_len)?.to_vec();
+    let sender = reader.bytes(sender_len)?.to_vec();
     Some(RecvMessage {
         msg_type,
         timestamp,
         msg_id,
         from,
         content,
+        sender,
     })
 }
 
@@ -217,6 +229,16 @@ pub fn encode_stopped() -> Vec<u8> {
 
 pub fn encode_stop() -> Vec<u8> {
     encode_frame(KIND_STOP, &[])
+}
+
+/// 编码「设置本账号 wxid」帧：payload 就是 wxid 的 UTF-8 字节。
+pub fn encode_set_self(wxid: &str) -> Vec<u8> {
+    encode_frame(KIND_SET_SELF, wxid.as_bytes())
+}
+
+/// 解码「设置本账号 wxid」帧。
+pub fn decode_set_self(payload: &[u8]) -> String {
+    String::from_utf8_lossy(payload).trim().to_string()
 }
 
 fn put_u32(buffer: &mut Vec<u8>, value: u32) {
@@ -318,6 +340,7 @@ mod tests {
             msg_id: 456,
             from: b"wxid_x".to_vec(),
             content: b"hi".to_vec(),
+            sender: b"wxid_sender".to_vec(),
         };
         let mut frame = encode_recv(&message);
         let (kind, payload) = parse_frame(&mut frame).unwrap();

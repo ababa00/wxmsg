@@ -99,6 +99,9 @@ static VEH_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static SENDING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// 本账号自己的 wxid，由宿主通过 `KIND_SET_SELF` 帧显式下发（来自 config.toml）。
+/// 用于区分私聊消息的方向：`0x018` 是自己时，对端在 `0x038`。
+static SELF_WXID: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 /// 发送锁 RAII guard：无论正常返回、panic 还是提前 break，都复位 `SENDING`，
 /// 避免微信内部发送能力被永久卡死（异常路径不会把 `SENDING` 留在 true）。
@@ -384,6 +387,14 @@ fn poll_send_pipe(pipe: HANDLE, buffer: &mut Vec<u8>) -> bool {
                                 borrow_deadline: None,
                             });
                         }
+                    }
+                }
+            }
+            proto::KIND_SET_SELF => {
+                let wxid = proto::decode_set_self(&payload);
+                if !wxid.is_empty() {
+                    if let Ok(mut guard) = SELF_WXID.lock() {
+                        *guard = Some(wxid.into_bytes());
                     }
                 }
             }
@@ -705,8 +716,20 @@ unsafe fn parse_recv(msg_ctx: *mut c_void) -> Option<proto::RecvMessage> {
     } else {
         0
     };
-    let from = read_std_string(object.add(0x018), 1024).unwrap_or_default();
+    let raw_from = read_std_string(object.add(0x018), 1024).unwrap_or_default();
     let content = read_std_string(object.add(0x180), 8192).unwrap_or_default();
+    // 0x038 / 0x058 可能不是 std::string（图片/文件/链接消息），用超严格读取。
+    let raw_peer = read_short_id(object.add(0x038));
+    let raw_sender = read_short_id(object.add(0x058));
+    // 归一成「会话 id」：群消息=群 id；私聊=对端 wxid（自己发私聊时取 0x038）。
+    let from = resolve_session(&raw_from, raw_peer.as_deref(), raw_sender.as_deref());
+    // 群消息剥离发送者前缀：群里「别人发的」消息内容形如 "wxid_xxx:\n正文"，
+    // 自己发的是纯正文。统一剥离后，插件/回调/界面拿到的都是干净内容。
+    let content = if is_chatroom(&from) {
+        strip_group_sender_prefix(&content)
+    } else {
+        content
+    };
 
     Some(proto::RecvMessage {
         msg_type,
@@ -714,7 +737,136 @@ unsafe fn parse_recv(msg_ctx: *mut c_void) -> Option<proto::RecvMessage> {
         msg_id,
         from,
         content,
+        sender: raw_sender.unwrap_or_default(),
     })
+}
+
+/// 剥离群消息内容的发送者前缀。
+///
+/// 群里别人发的消息，`content` 以发送者标识开头，形如：
+///   * `wxid_58ih7tlysn0611:`（wxid）
+///   * `lb123zaihu:` / `Satan_0807:`（自定义微信号，字母开头）
+/// 后面跟 `:` 与正文（可能有换行）。自己发的消息是纯正文，无前缀。
+fn strip_group_sender_prefix(content: &[u8]) -> Vec<u8> {
+    // 第一个冒号或换行之前的部分，必须是微信号形态才剥
+    let colon = content.iter().position(|&b| b == b':');
+    let nl = content.iter().position(|&b| b == b'\n');
+    let cut = match (colon, nl) {
+        (Some(c), Some(n)) => c.min(n),
+        (Some(c), None) => c,
+        (None, Some(n)) => n,
+        (None, None) => content.len(),
+    };
+    if cut < 5 || cut > 96 {
+        return content.to_vec();
+    }
+    let head = &content[..cut];
+    if !looks_like_sender_id(head) {
+        return content.to_vec();
+    }
+    let mut rest = &content[cut..];
+    while !rest.is_empty()
+        && (rest[0] == b':'
+            || rest[0] == b'\n'
+            || rest[0] == b'\r'
+            || rest[0] == b' '
+            || rest[0] == b'\t')
+    {
+        rest = &rest[1..];
+    }
+    rest.to_vec()
+}
+
+/// 判断一段字节是否形如微信号标识：
+///   * `wxid_` 开头，后跟至少 1 个 [A-Za-z0-9_-]
+///   * 或字母开头，后跟 [A-Za-z0-9_-]，总长 5..=32（覆盖自定义微信号 lb123zaihu / Satan_0807）
+fn looks_like_sender_id(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 32 {
+        return false;
+    }
+    if b.starts_with(b"wxid_") {
+        return b.len() > 5 && b[5..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    }
+    // 自定义微信号：字母开头，后续字母/数字/下划线/减号
+    if !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    b.len() >= 5
+        && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+/// 归一消息的「会话 id」。
+///
+/// 实测 4.2.0.53 的消息对象字段语义（message object）：
+///   * 别人发的群消息：0x018 = 群 id，0x038 = 自己
+///   * 自己发的群消息：0x018 = 自己，0x038 = 群 id
+///   * 自己发的私聊：  0x018 = 自己，0x038 = 对方
+///   * 别人发的私聊：  0x018 = 对方，0x038 = 自己
+///
+/// 规则：
+///   1. 0x018 是群 id → 返回它（别人发的群）。
+///   2. 0x038 是群 id → 返回它（自己发的群）。
+///   3. 私聊：用配置的 self_wxid 判断方向：
+///      - 0x018 == self → 自己发的，对端是 0x038
+///      - 0x038 == self → 别人发的，对端是 0x018
+fn resolve_session(raw_from: &[u8], peer: Option<&[u8]>, _sender: Option<&[u8]>) -> Vec<u8> {
+    if is_chatroom(raw_from) {
+        return raw_from.to_vec();
+    }
+    if let Some(peer) = peer {
+        if is_chatroom(peer) {
+            return peer.to_vec();
+        }
+    }
+    if let Some(peer) = peer {
+        if !peer.is_empty() && !is_chatroom(peer) {
+            if let Some(me) = self_wxid() {
+                // 自己发的私聊 → 对端是 0x038（wxid_ 或自定义微信号均可）
+                if raw_from == me.as_slice() && peer != me.as_slice() && looks_like_sender_id(peer) {
+                    return peer.to_vec();
+                }
+                // 别人发的私聊 → 对端是 0x018
+                if peer == me.as_slice() {
+                    return raw_from.to_vec();
+                }
+            }
+        }
+    }
+    raw_from.to_vec()
+}
+
+fn is_chatroom(value: &[u8]) -> bool {
+    value.ends_with(b"@chatroom")
+}
+
+fn self_wxid() -> Option<Vec<u8>> {
+    SELF_WXID.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// 超严格读取短 id 字符串（用于 0x038/0x058 这类可能不是 std::string 的字段）。
+///
+/// 只在 size/capacity 完全符合「短会话 id」特征时才读取，且指针必须通过
+/// VirtualQuery 校验；任何一项不符立即返回 None。这样即使该偏移存放的是
+/// 指针、整数或其他二进制，也不会触发越界访问。
+unsafe fn read_short_id(base: *const u8) -> Option<Vec<u8>> {
+    if !readable(base, 0x20) {
+        return None;
+    }
+    let size = *(base.add(0x10) as *const usize);
+    let capacity = *(base.add(0x18) as *const usize);
+    // 会话 id 都很短（wxid_xxx / 数字@chatroom），128 字节足够。
+    if size == 0 || size > 128 || capacity < size || capacity > 0x1000 {
+        return None;
+    }
+    let data = if capacity > 0x0F {
+        *(base as *const *const u8)
+    } else {
+        base
+    };
+    if data.is_null() || !readable(data, size) {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(data, size).to_vec())
 }
 
 unsafe fn read_std_string(base: *const u8, max: usize) -> Option<Vec<u8>> {
@@ -1170,5 +1322,126 @@ mod tests {
         assert!(BATCH_LIMIT >= 1);
         assert!(MAX_RETRIES >= 1);
         assert!(BATCH_LIMIT >= MAX_RETRIES as usize);
+    }
+
+    // ---- 群消息发送者前缀剥离 ----
+
+    #[test]
+    fn strip_wxid_prefix() {
+        let s = "wxid_58ih7tlysn0611:\n自动发的还是过不了，服了";
+        assert_eq!(
+            String::from_utf8(strip_group_sender_prefix(s.as_bytes())).unwrap(),
+            "自动发的还是过不了，服了"
+        );
+    }
+
+    #[test]
+    fn strip_custom_wxid_prefix() {
+        // 自定义微信号（字母开头），日志实测 lb123zaihu / Satan_0807
+        let s1 = "lb123zaihu:\n我还是觉得ntchat比较稳";
+        assert_eq!(
+            String::from_utf8(strip_group_sender_prefix(s1.as_bytes())).unwrap(),
+            "我还是觉得ntchat比较稳"
+        );
+        let s2 = "Satan_0807:\n现在都过去多久了";
+        assert_eq!(
+            String::from_utf8(strip_group_sender_prefix(s2.as_bytes())).unwrap(),
+            "现在都过去多久了"
+        );
+    }
+
+    #[test]
+    fn strip_prefix_without_newline() {
+        let s = "wxid_58ih7tlysn0611:dp";
+        assert_eq!(
+            String::from_utf8(strip_group_sender_prefix(s.as_bytes())).unwrap(),
+            "dp"
+        );
+    }
+
+    #[test]
+    fn strip_plain_content_unchanged() {
+        // 自己发的消息（纯正文）、以及不以微信号开头的消息不动
+        assert_eq!(strip_group_sender_prefix(b"dp"), b"dp");
+        assert_eq!(strip_group_sender_prefix("没区别".as_bytes()), "没区别".as_bytes());
+        assert_eq!(strip_group_sender_prefix("都是hook".as_bytes()), "都是hook".as_bytes());
+    }
+
+    #[test]
+    fn strip_prefix_does_not_eat_regular_messages() {
+        // 冒号出现在正文里、但开头不是微信号形态 → 不剥
+        assert_eq!(
+            strip_group_sender_prefix("时间: 12:30".as_bytes()),
+            "时间: 12:30".as_bytes()
+        );
+        // 纯数字开头的短段不当作微信号
+        assert_eq!(
+            strip_group_sender_prefix("123456: 你好".as_bytes()),
+            "123456: 你好".as_bytes()
+        );
+    }
+
+    // ---- resolve_session 会话归一（对端自定义微信号也要能归出来）----
+
+    fn with_self_wxid<F: FnOnce() -> ()>(wxid: &str, f: F) {
+        let _ = SELF_WXID.lock().map(|mut guard| {
+            *guard = Some(wxid.as_bytes().to_vec());
+        });
+        f();
+        let _ = SELF_WXID.lock().map(|mut guard| {
+            *guard = None;
+        });
+    }
+
+    #[test]
+    fn resolve_own_private_msg_to_custom_wxid_peer() {
+        // 自己发的私聊，对端是自定义微信号（非 wxid_ 开头）→ 归一为对端
+        with_self_wxid("wxid_k5bblrqlu5j721", || {
+            let from = resolve_session(
+                b"wxid_k5bblrqlu5j721", // 0x018 = 自己
+                Some(b"lb123zaihu"),     // 0x038 = 对端（自定义微信号）
+                Some(b"wxid_k5bblrqlu5j721"),
+            );
+            assert_eq!(from, b"lb123zaihu");
+        });
+    }
+
+    #[test]
+    fn resolve_own_private_msg_to_wxid_peer() {
+        // 自己发的私聊，对端是 wxid_ → 归一为对端（原行为保持）
+        with_self_wxid("wxid_k5bblrqlu5j721", || {
+            let from = resolve_session(
+                b"wxid_k5bblrqlu5j721",
+                Some(b"wxid_6a97iislwh5a22"),
+                Some(b"wxid_k5bblrqlu5j721"),
+            );
+            assert_eq!(from, b"wxid_6a97iislwh5a22");
+        });
+    }
+
+    #[test]
+    fn resolve_others_private_msg_peer_is_self() {
+        // 别人发的私聊：0x018 = 对方，0x038 = 自己 → 归一为对方
+        with_self_wxid("wxid_k5bblrqlu5j721", || {
+            let from = resolve_session(
+                b"lb123zaihu",          // 0x018 = 对方（自定义微信号）
+                Some(b"wxid_k5bblrqlu5j721"), // 0x038 = 自己
+                Some(b"lb123zaihu"),
+            );
+            assert_eq!(from, b"lb123zaihu");
+        });
+    }
+
+    #[test]
+    fn resolve_self_unknown_peer_falls_back() {
+        // 自己发的私聊但对端读不出微信号形态 → 兜底 raw_from
+        with_self_wxid("wxid_k5bblrqlu5j721", || {
+            let from = resolve_session(
+                b"wxid_k5bblrqlu5j721",
+                Some(b"119.120.121.122"), // 非微信号形态
+                Some(b"wxid_k5bblrqlu5j721"),
+            );
+            assert_eq!(from, b"wxid_k5bblrqlu5j721");
+        });
     }
 }

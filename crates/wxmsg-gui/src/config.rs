@@ -8,6 +8,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// 默认插件工作目录（自用环境；配置里可覆盖）。
+pub const DEFAULT_PLUGIN_DIR: &str = r"C:\Users\EDY\Documents\ao\dapan-heatmap";
+
 /// 一个插件回调地址。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallbackConfig {
@@ -20,13 +23,37 @@ fn default_enabled() -> bool {
     true
 }
 
+/// 一个插件配置（白名单 + 指令 + 开关）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginConfig {
+    /// 插件名，如 `dapan-heatmap`。
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// 触发白名单：只有来自这些用户/群（`from` 字段）的消息才触发插件。
+    #[serde(default)]
+    pub whitelist: Vec<String>,
+    /// 指令列表：消息内容等于指令，或以「指令 + 空格」开头即命中。
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// 插件工作目录（如 dapan-heatmap 项目根），空则使用内置默认。
+    #[serde(default)]
+    pub dir: String,
+    /// 执行入口（程序 + 参数），如 `["node","dapan.js"]`；空则默认 node dapan.js。
+    #[serde(default)]
+    pub entry: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub token: String,
+    /// 本账号自己的 wxid，用于归一「自己发出的私聊/群消息」会话（可留空）。
+    pub self_wxid: String,
     pub callbacks: Vec<CallbackConfig>,
+    pub plugins: Vec<PluginConfig>,
     pub auto_inject: bool,
 }
 
@@ -36,7 +63,9 @@ impl Default for AppConfig {
             host: "127.0.0.1".to_string(),
             port: 9999,
             token: String::new(),
+            self_wxid: String::new(),
             callbacks: Vec::new(),
+            plugins: Vec::new(),
             auto_inject: false,
         }
     }
@@ -92,7 +121,31 @@ impl AppConfig {
             port: self.port,
             token: self.effective_token(),
             callback_urls: self.effective_callback_urls(),
+            self_wxid: self.self_wxid.trim().to_string(),
         }
+    }
+
+    /// 转换为插件运行时规则；`dir` 为空时使用默认工作目录。
+    pub fn to_plugin_rules(&self) -> Vec<crate::backend::PluginRule> {
+        self.plugins
+            .iter()
+            .map(|plugin| crate::backend::PluginRule {
+                name: plugin.name.clone(),
+                enabled: plugin.enabled,
+                whitelist: plugin.whitelist.clone(),
+                commands: plugin.commands.clone(),
+                dir: if plugin.dir.trim().is_empty() {
+                    DEFAULT_PLUGIN_DIR.to_string()
+                } else {
+                    plugin.dir.trim().to_string()
+                },
+                entry: if plugin.entry.is_empty() {
+                    vec!["node".to_string(), "dapan.js".to_string()]
+                } else {
+                    plugin.entry.clone()
+                },
+            })
+            .collect()
     }
 }
 
@@ -148,6 +201,8 @@ mod tests {
                     enabled: false,
                 },
             ],
+            plugins: Vec::new(),
+            self_wxid: "wxid_test".to_string(),
             auto_inject: true,
         };
         config.save(&path).expect("配置应写入成功");

@@ -442,22 +442,52 @@
       border-color: #2E3399;
     }
     .btn-outline-secondary {
+      --bs-btn-color: var(--pri);
+      --bs-btn-bg: rgba(118, 116, 233, .1);
+      --bs-btn-border-color: rgba(118, 116, 233, .2);
+      --bs-btn-hover-color: var(--pri);
+      --bs-btn-hover-bg: rgba(118, 116, 233, .16);
+      --bs-btn-hover-border-color: rgba(118, 116, 233, .7);
+      --bs-btn-active-color: var(--pri);
+      --bs-btn-active-bg: rgba(118, 116, 233, .2);
+      --bs-btn-active-border-color: rgba(118, 116, 233, .7);
       color: var(--pri);
       background: rgba(118, 116, 233, .1);
       border-color: rgba(118, 116, 233, .2);
     }
     .btn-outline-secondary:hover:not(:disabled) {
+      color: var(--pri);
       border-color: rgba(118, 116, 233, .7);
       background: rgba(118, 116, 233, .16);
     }
+    .btn-outline-secondary:focus-visible {
+      color: var(--pri);
+      border-color: rgba(118, 116, 233, .7);
+      box-shadow: 0 0 0 3px var(--pri-weak);
+    }
     .btn-outline-danger {
+      --bs-btn-color: var(--bad);
+      --bs-btn-bg: rgba(227, 77, 89, .1);
+      --bs-btn-border-color: rgba(227, 77, 89, .2);
+      --bs-btn-hover-color: var(--bad);
+      --bs-btn-hover-bg: rgba(227, 77, 89, .16);
+      --bs-btn-hover-border-color: rgba(227, 77, 89, .7);
+      --bs-btn-active-color: var(--bad);
+      --bs-btn-active-bg: rgba(227, 77, 89, .2);
+      --bs-btn-active-border-color: rgba(227, 77, 89, .7);
       color: var(--bad);
       background: rgba(227, 77, 89, .1);
       border-color: rgba(227, 77, 89, .2);
     }
     .btn-outline-danger:hover:not(:disabled) {
+      color: var(--bad);
       border-color: rgba(227, 77, 89, .7);
       background: rgba(227, 77, 89, .16);
+    }
+    .btn-outline-danger:focus-visible {
+      color: var(--bad);
+      border-color: rgba(227, 77, 89, .7);
+      box-shadow: 0 0 0 3px rgba(227, 77, 89, .16);
     }
     .btn:disabled { opacity: .4; cursor: not-allowed; }
     .spinner {
@@ -494,6 +524,14 @@
       font-size: 12px;
       letter-spacing: 1px;
       line-height: 1.9;
+    }
+    /* 表格滚动区内的空态：水平+垂直居中 */
+    .table-scroll > .empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 240px;
     }
     .empty-icon {
       font-size: 26px; opacity: .35;
@@ -808,6 +846,11 @@
         <span class="ico">⇄</span>消息回调
       </button>
 
+      <div class="side-label">扩展</div>
+      <button class="nav-btn" data-pane="pane-plugins">
+        <span class="ico">◈</span>插件
+      </button>
+
       <div class="side-label">配置</div>
       <button class="nav-btn" data-pane="pane-service">
         <span class="ico">⚙</span>服务配置
@@ -874,7 +917,8 @@
                   <tr>
                     <th style="width:96px">时间</th>
                     <th style="width:76px">类型</th>
-                    <th style="width:210px">来自</th>
+                    <th style="width:200px">来自</th>
+                    <th style="width:150px">发送者</th>
                     <th>内容</th>
                   </tr>
                 </thead>
@@ -930,7 +974,8 @@
                   <th style="width:64px">#</th>
                   <th style="width:104px">时间</th>
                   <th style="width:88px">类型</th>
-                  <th style="width:220px">来自</th>
+                  <th style="width:200px">来自</th>
+                  <th style="width:150px">发送者</th>
                   <th style="width:140px">msgId</th>
                   <th>内容</th>
                 </tr>
@@ -1022,6 +1067,31 @@
         </div>
       </section>
 
+      <section id="pane-plugins" class="pane" hidden>
+        <div class="pane-head">
+          <div>
+            <h1>插件</h1>
+            <p>白名单内的用户/群发送指定指令时自动触发插件（插件在 config.toml 中配置）</p>
+          </div>
+        </div>
+        <div class="pane-scroll">
+          <div class="card">
+            <div class="card-head">
+              <span class="wx-card-title">插件列表</span>
+              <span class="wx-card-sub">白名单 / 指令用英文逗号分隔；保存后立即生效</span>
+            </div>
+            <div class="card-body">
+              <div id="pluginList"></div>
+              <div id="pluginEmpty" class="empty" style="padding:48px 20px">
+                <div class="empty-icon">◈</div>
+                还没有配置插件<br>
+                <span style="font-size:12.5px">在程序目录的 config.toml 中配置 [[plugins]]</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section id="pane-service" class="pane" hidden>
         <div class="pane-head">
           <div>
@@ -1051,6 +1121,11 @@
                   <label class="form-label" for="token">Token（可选）</label>
                   <input id="token" class="form-control" type="password" placeholder="留空表示不鉴权">
                   <div class="hint">设置后请求需带 Authorization: Bearer &lt;token&gt;；保存后立即生效</div>
+                </div>
+                <div class="col-12">
+                  <label class="form-label" for="selfWxid">本账号 wxid（可选）</label>
+                  <input id="selfWxid" class="form-control" placeholder="wxid_xxxxxxxx">
+                  <div class="hint">用于把「自己发出的私聊 / 群消息」归一成正确会话；留空时按原样使用消息来源</div>
                 </div>
                 <div class="col-12">
                   <div class="form-check" style="font-size:13.5px">
@@ -1204,6 +1279,72 @@
       $('callbackEmpty').style.display = $('callbackList').children.length ? 'none' : 'block';
     }
 
+    // ---------- 插件 ----------
+    function addPluginRow(plugin) {
+      const row = document.createElement('div');
+      row.className = 'cb-row' + (plugin.enabled === false ? ' off' : '');
+      row.style.cssText = 'display:grid;grid-template-columns:130px 1.2fr 1fr auto auto;gap:8px;align-items:center';
+      row.dataset.pluginName = plugin.name || '';
+      row.dataset.dir = plugin.dir || '';
+      row.dataset.entry = JSON.stringify(plugin.entry || []);
+
+      const name = document.createElement('div');
+      name.className = 'mono';
+      name.style.cssText = 'font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+      name.textContent = row.dataset.pluginName || '(未命名)';
+
+      const wl = document.createElement('input');
+      wl.type = 'text';
+      wl.className = 'form-control';
+      wl.style.padding = '7px 12px';
+      wl.placeholder = '白名单：群/用户 id，逗号分隔';
+      wl.value = (plugin.whitelist || []).join(',');
+      wl.dataset.role = 'whitelist';
+      wl.addEventListener('change', persistPlugins);
+
+      const cmd = document.createElement('input');
+      cmd.type = 'text';
+      cmd.className = 'form-control';
+      cmd.style.padding = '7px 12px';
+      cmd.placeholder = '指令，逗号分隔（如 dp）';
+      cmd.value = (plugin.commands || []).join(',');
+      cmd.dataset.role = 'commands';
+      cmd.addEventListener('change', persistPlugins);
+
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.className = 'form-check-input m-0';
+      check.checked = plugin.enabled !== false;
+      check.dataset.role = 'enabled';
+      check.title = '启用';
+      check.addEventListener('change', () => {
+        row.classList.toggle('off', !check.checked);
+        persistPlugins();
+      });
+
+      const remove = document.createElement('button');
+      remove.className = 'btn btn-outline-danger btn-sm';
+      remove.style.whiteSpace = 'nowrap';
+      remove.textContent = '删除';
+      remove.addEventListener('click', () => {
+        row.remove();
+        syncPluginEmpty();
+        persistPlugins();
+      });
+
+      row.append(name, wl, cmd, check, remove);
+      $('pluginList').appendChild(row);
+      syncPluginEmpty();
+    }
+
+    function persistPlugins() {
+      post('save_config', { config: collectConfig(), silent: true });
+    }
+
+    function syncPluginEmpty() {
+      $('pluginEmpty').style.display = $('pluginList').children.length ? 'none' : 'block';
+    }
+
     // 回调测试交给 Rust 侧执行（浏览器 fetch 会被 CORS 挡住，localhost 也一样）
     const pendingTests = new Map();
 
@@ -1256,10 +1397,14 @@
       $('host').value = config.host || '127.0.0.1';
       $('port').value = config.port || 9999;
       $('token').value = config.token || '';
+      $('selfWxid').value = config.self_wxid || '';
       $('autoInject').checked = !!config.auto_inject;
       $('callbackList').innerHTML = '';
       (config.callbacks || []).forEach((item) => addCallbackRow(item.url, item.enabled));
       syncCallbackEmpty();
+      $('pluginList').innerHTML = '';
+      (config.plugins || []).forEach((plugin) => addPluginRow(plugin));
+      syncPluginEmpty();
     }
 
     function collectConfig() {
@@ -1267,12 +1412,24 @@
         url: row.querySelector('input[type=text]').value.trim(),
         enabled: row.querySelector('input[type=checkbox]').checked,
       })).filter((item) => item.url);
+      const plugins = Array.from($('pluginList').children).map((row) => ({
+        name: row.dataset.pluginName || '',
+        enabled: row.querySelector('[data-role=enabled]').checked,
+        whitelist: (row.querySelector('[data-role=whitelist]').value || '')
+          .split(',').map((s) => s.trim()).filter(Boolean),
+        commands: (row.querySelector('[data-role=commands]').value || '')
+          .split(',').map((s) => s.trim()).filter(Boolean),
+        dir: row.dataset.dir || '',
+        entry: JSON.parse(row.dataset.entry || '[]'),
+      })).filter((item) => item.name);
       return {
         host: $('host').value.trim(),
         port: parseInt($('port').value || '0', 10),
         token: $('token').value.trim(),
+        self_wxid: $('selfWxid').value.trim(),
         auto_inject: $('autoInject').checked,
         callbacks: callbacks,
+        plugins: plugins,
       };
     }
 
@@ -1337,6 +1494,11 @@
         from.innerHTML = '<span class="truncate">' + escapeHtml(m.from || '—') + '</span>';
         from.title = m.from || '';
 
+        const sender = document.createElement('td');
+        sender.className = 'mono';
+        sender.innerHTML = '<span class="truncate">' + escapeHtml(m.sender || '—') + '</span>';
+        sender.title = m.sender || '';
+
         const id = document.createElement('td');
         id.className = 'mono';
         id.style.color = 'var(--muted)';
@@ -1346,7 +1508,7 @@
         content.innerHTML = '<span class="truncate">' + escapeHtml(m.content || '') + '</span>';
         content.title = m.content || '';
 
-        tr.append(seq, time, type, from, id, content);
+        tr.append(seq, time, type, from, sender, id, content);
         frag.appendChild(tr);
       });
       body.appendChild(frag);
@@ -1381,10 +1543,14 @@
         from.className = 'mono';
         from.innerHTML = '<span class="truncate">' + escapeHtml(m.from || '—') + '</span>';
         from.title = m.from || '';
+        const sender = document.createElement('td');
+        sender.className = 'mono';
+        sender.innerHTML = '<span class="truncate">' + escapeHtml(m.sender || '—') + '</span>';
+        sender.title = m.sender || '';
         const content = document.createElement('td');
         content.innerHTML = '<span class="truncate">' + escapeHtml(m.content || '') + '</span>';
         content.title = m.content || '';
-        tr.append(time, type, from, content);
+        tr.append(time, type, from, sender, content);
         frag.appendChild(tr);
       });
       body.appendChild(frag);
@@ -1544,15 +1710,15 @@
     };
 
     $('logClearBtn').onclick = () => {
-      view.logClearedAt = 1;
-      $('logBox').textContent = '（视图已清空，重新加载后恢复）';
-      toast('日志视图已清空', 'success');
+      // 交给 Rust 清空（本地操作日志 + 服务层事件日志）；toast 由 Rust 返回通知统一弹
+      $('logBox').textContent = '';
+      post('clear_log');
     };
-    $('logCopyBtn').onclick = async () => {
-      try {
-        await navigator.clipboard.writeText($('logBox').textContent);
-        toast('日志已复制', 'success');
-      } catch (error) { toast('复制失败：' + error.message, 'danger'); }
+    $('logCopyBtn').onclick = () => {
+      const text = $('logBox').textContent || '';
+      if (!text.trim()) { toast('没有可复制的日志', 'warning'); return; }
+      // 交给 Rust 侧写剪贴板；toast 由 Rust 返回通知统一弹
+      post('copy_text', { text: text });
     };
 
     document.addEventListener('keydown', (event) => {

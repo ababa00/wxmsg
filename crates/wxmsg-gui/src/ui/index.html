@@ -442,22 +442,52 @@
       border-color: #2E3399;
     }
     .btn-outline-secondary {
+      --bs-btn-color: var(--pri);
+      --bs-btn-bg: rgba(118, 116, 233, .1);
+      --bs-btn-border-color: rgba(118, 116, 233, .2);
+      --bs-btn-hover-color: var(--pri);
+      --bs-btn-hover-bg: rgba(118, 116, 233, .16);
+      --bs-btn-hover-border-color: rgba(118, 116, 233, .7);
+      --bs-btn-active-color: var(--pri);
+      --bs-btn-active-bg: rgba(118, 116, 233, .2);
+      --bs-btn-active-border-color: rgba(118, 116, 233, .7);
       color: var(--pri);
       background: rgba(118, 116, 233, .1);
       border-color: rgba(118, 116, 233, .2);
     }
     .btn-outline-secondary:hover:not(:disabled) {
+      color: var(--pri);
       border-color: rgba(118, 116, 233, .7);
       background: rgba(118, 116, 233, .16);
     }
+    .btn-outline-secondary:focus-visible {
+      color: var(--pri);
+      border-color: rgba(118, 116, 233, .7);
+      box-shadow: 0 0 0 3px var(--pri-weak);
+    }
     .btn-outline-danger {
+      --bs-btn-color: var(--bad);
+      --bs-btn-bg: rgba(227, 77, 89, .1);
+      --bs-btn-border-color: rgba(227, 77, 89, .2);
+      --bs-btn-hover-color: var(--bad);
+      --bs-btn-hover-bg: rgba(227, 77, 89, .16);
+      --bs-btn-hover-border-color: rgba(227, 77, 89, .7);
+      --bs-btn-active-color: var(--bad);
+      --bs-btn-active-bg: rgba(227, 77, 89, .2);
+      --bs-btn-active-border-color: rgba(227, 77, 89, .7);
       color: var(--bad);
       background: rgba(227, 77, 89, .1);
       border-color: rgba(227, 77, 89, .2);
     }
     .btn-outline-danger:hover:not(:disabled) {
+      color: var(--bad);
       border-color: rgba(227, 77, 89, .7);
       background: rgba(227, 77, 89, .16);
+    }
+    .btn-outline-danger:focus-visible {
+      color: var(--bad);
+      border-color: rgba(227, 77, 89, .7);
+      box-shadow: 0 0 0 3px rgba(227, 77, 89, .16);
     }
     .btn:disabled { opacity: .4; cursor: not-allowed; }
     .spinner {
@@ -494,6 +524,14 @@
       font-size: 12px;
       letter-spacing: 1px;
       line-height: 1.9;
+    }
+    /* 表格滚动区内的空态：水平+垂直居中 */
+    .table-scroll > .empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 240px;
     }
     .empty-icon {
       font-size: 26px; opacity: .35;
@@ -874,7 +912,8 @@
                   <tr>
                     <th style="width:96px">时间</th>
                     <th style="width:76px">类型</th>
-                    <th style="width:210px">来自</th>
+                    <th style="width:200px">来自</th>
+                    <th style="width:150px">发送者</th>
                     <th>内容</th>
                   </tr>
                 </thead>
@@ -930,7 +969,8 @@
                   <th style="width:64px">#</th>
                   <th style="width:104px">时间</th>
                   <th style="width:88px">类型</th>
-                  <th style="width:220px">来自</th>
+                  <th style="width:200px">来自</th>
+                  <th style="width:150px">发送者</th>
                   <th style="width:140px">msgId</th>
                   <th>内容</th>
                 </tr>
@@ -1051,6 +1091,11 @@
                   <label class="form-label" for="token">Token（可选）</label>
                   <input id="token" class="form-control" type="password" placeholder="留空表示不鉴权">
                   <div class="hint">设置后请求需带 Authorization: Bearer &lt;token&gt;；保存后立即生效</div>
+                </div>
+                <div class="col-12">
+                  <label class="form-label" for="selfWxid">本账号 wxid（可选）</label>
+                  <input id="selfWxid" class="form-control" placeholder="wxid_xxxxxxxx">
+                  <div class="hint">用于把「自己发出的私聊 / 群消息」归一成正确会话；留空时按原样使用消息来源</div>
                 </div>
                 <div class="col-12">
                   <div class="form-check" style="font-size:13.5px">
@@ -1256,6 +1301,7 @@
       $('host').value = config.host || '127.0.0.1';
       $('port').value = config.port || 9999;
       $('token').value = config.token || '';
+      $('selfWxid').value = config.self_wxid || '';
       $('autoInject').checked = !!config.auto_inject;
       $('callbackList').innerHTML = '';
       (config.callbacks || []).forEach((item) => addCallbackRow(item.url, item.enabled));
@@ -1271,6 +1317,7 @@
         host: $('host').value.trim(),
         port: parseInt($('port').value || '0', 10),
         token: $('token').value.trim(),
+        self_wxid: $('selfWxid').value.trim(),
         auto_inject: $('autoInject').checked,
         callbacks: callbacks,
       };
@@ -1337,6 +1384,11 @@
         from.innerHTML = '<span class="truncate">' + escapeHtml(m.from || '—') + '</span>';
         from.title = m.from || '';
 
+        const sender = document.createElement('td');
+        sender.className = 'mono';
+        sender.innerHTML = '<span class="truncate">' + escapeHtml(m.sender || '—') + '</span>';
+        sender.title = m.sender || '';
+
         const id = document.createElement('td');
         id.className = 'mono';
         id.style.color = 'var(--muted)';
@@ -1346,7 +1398,7 @@
         content.innerHTML = '<span class="truncate">' + escapeHtml(m.content || '') + '</span>';
         content.title = m.content || '';
 
-        tr.append(seq, time, type, from, id, content);
+        tr.append(seq, time, type, from, sender, id, content);
         frag.appendChild(tr);
       });
       body.appendChild(frag);
@@ -1381,10 +1433,14 @@
         from.className = 'mono';
         from.innerHTML = '<span class="truncate">' + escapeHtml(m.from || '—') + '</span>';
         from.title = m.from || '';
+        const sender = document.createElement('td');
+        sender.className = 'mono';
+        sender.innerHTML = '<span class="truncate">' + escapeHtml(m.sender || '—') + '</span>';
+        sender.title = m.sender || '';
         const content = document.createElement('td');
         content.innerHTML = '<span class="truncate">' + escapeHtml(m.content || '') + '</span>';
         content.title = m.content || '';
-        tr.append(time, type, from, content);
+        tr.append(time, type, from, sender, content);
         frag.appendChild(tr);
       });
       body.appendChild(frag);
@@ -1544,15 +1600,15 @@
     };
 
     $('logClearBtn').onclick = () => {
-      view.logClearedAt = 1;
-      $('logBox').textContent = '（视图已清空，重新加载后恢复）';
-      toast('日志视图已清空', 'success');
+      // 交给 Rust 清空（本地操作日志 + 服务层事件日志）；toast 由 Rust 返回通知统一弹
+      $('logBox').textContent = '';
+      post('clear_log');
     };
-    $('logCopyBtn').onclick = async () => {
-      try {
-        await navigator.clipboard.writeText($('logBox').textContent);
-        toast('日志已复制', 'success');
-      } catch (error) { toast('复制失败：' + error.message, 'danger'); }
+    $('logCopyBtn').onclick = () => {
+      const text = $('logBox').textContent || '';
+      if (!text.trim()) { toast('没有可复制的日志', 'warning'); return; }
+      // 交给 Rust 侧写剪贴板；toast 由 Rust 返回通知统一弹
+      post('copy_text', { text: text });
     };
 
     document.addEventListener('keydown', (event) => {

@@ -85,6 +85,14 @@ impl WebApp {
         }
     }
 
+    /// 把 config 里的 self_wxid 交给服务层（存储 + 已注入时立即下发给 Hook）。
+    fn apply_self_wxid(&mut self) {
+        let wxid = self.config.self_wxid.trim().to_string();
+        if let Some(service) = self.service.clone() {
+            service.update_self_wxid(&wxid);
+        }
+    }
+
     fn start_server(&mut self) -> Result<(), String> {
         if self.server.is_some() {
             return Err("HTTP 服务已在运行".to_string());
@@ -103,6 +111,8 @@ impl WebApp {
                 return Err(format!("自动注入失败: {error}"));
             }
             self.log_line("自动注入并开始监听");
+            // 注入成功后再下发 self_wxid（此时 Hook 管道才存在）
+            self.apply_self_wxid();
         }
         Ok(())
     }
@@ -241,6 +251,8 @@ impl WebApp {
                                 ));
                             }
                         }
+                        // self_wxid 支持热更新（已注入时立即下发）
+                        self.apply_self_wxid();
                         self.log_line(format!("配置已保存: {}", self.config_path.display()));
 
                         if silent {
@@ -254,9 +266,14 @@ impl WebApp {
                     Err(error) => Err(format!("配置格式无效: {error}")),
                 }
             }
-            "inject" => self
-                .with_service(|service| service.inject().and_then(|_| service.start_listen()))
-                .map(|_| "注入成功，已开始监听"),
+            "inject" => {
+                let result = self
+                    .with_service(|service| service.inject().and_then(|_| service.start_listen()));
+                if result.is_ok() {
+                    self.apply_self_wxid();
+                }
+                result.map(|_| "注入成功，已开始监听")
+            }
             "unload" => self
                 .with_service(|service| service.unload())
                 .map(|_| "卸载成功"),
@@ -294,6 +311,14 @@ impl WebApp {
                         .map(|_| "已复制")
                         .map_err(|error| format!("复制失败：{error}"))
                 }
+            }
+            "clear_log" => {
+                // 清空 GUI 本地操作日志 + 服务层事件日志
+                self.log.clear();
+                if let Some(service) = &self.service {
+                    service.clear_events();
+                }
+                Ok("日志已清空")
             }
             other => Err(format!("未知命令: {other}")),
         };

@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub token: String,
+    /// 本账号自己的 wxid，用于归一「自己发出的私聊/群消息」会话（可留空）。
+    pub self_wxid: String,
     pub callbacks: Vec<CallbackConfig>,
     pub auto_inject: bool,
 }
@@ -36,6 +38,7 @@ impl Default for AppConfig {
             host: "127.0.0.1".to_string(),
             port: 9999,
             token: String::new(),
+            self_wxid: String::new(),
             callbacks: Vec::new(),
             auto_inject: false,
         }
@@ -92,6 +95,7 @@ impl AppConfig {
             port: self.port,
             token: self.effective_token(),
             callback_urls: self.effective_callback_urls(),
+            self_wxid: self.self_wxid.trim().to_string(),
         }
     }
 }
@@ -148,6 +152,7 @@ mod tests {
                     enabled: false,
                 },
             ],
+            self_wxid: "wxid_test".to_string(),
             auto_inject: true,
         };
         config.save(&path).expect("配置应写入成功");

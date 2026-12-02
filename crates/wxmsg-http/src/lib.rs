@@ -27,6 +27,8 @@ pub struct Config {
     pub token: Option<String>,
     /// 已启用的消息回调地址；每条消息会分别投递到每个地址。
     pub callback_urls: Vec<String>,
+    /// 本账号自己的 wxid；注入成功时服务层自动下发给 Hook（用于私聊/自己发群的会话归一）。
+    pub self_wxid: String,
 }
 
 impl Default for Config {
@@ -36,6 +38,7 @@ impl Default for Config {
             port: 9999,
             token: None,
             callback_urls: Vec::new(),
+            self_wxid: String::new(),
         }
     }
 }
@@ -56,8 +59,12 @@ pub struct MessageRecord {
     pub msg_type: i32,
     pub timestamp: u64,
     pub msg_id: u64,
+    /// 会话 id（群 id / wxid）。
     pub from: String,
+    /// 消息内容（群消息已剥离发送者前缀）。
     pub content: String,
+    /// 实际发送者 wxid（群消息的发言人）。
+    pub sender: String,
 }
 
 /// 不依赖 HTTP 的服务控制句柄。GUI 可以直接通过它控制同一套注入/监听状态。
@@ -121,6 +128,21 @@ impl Service {
     pub fn events(&self) -> Vec<String> {
         self.state.events_snapshot()
     }
+
+    /// 清空运行时事件日志（GUI「清空视图」用）。
+    pub fn clear_events(&self) {
+        self.state.clear_events();
+    }
+
+    /// 告知 Hook 本账号自己的 wxid（用于归一私聊/自己发的群消息会话）。
+    pub fn set_self_wxid(&self, wxid: &str) -> Result<(), String> {
+        wxmsg::set_self_wxid(wxid)
+    }
+
+    /// 运行时更新 self_wxid（存入服务层；已注入时立即下发给 Hook）。
+    pub fn update_self_wxid(&self, wxid: &str) {
+        self.state.update_self_wxid(wxid);
+    }
 }
 
 /// 已启动的 HTTP 服务。停止或 drop 时会关闭监听线程。
@@ -145,6 +167,7 @@ impl HttpServer {
         let token = config.token.clone();
         let host = config.host.clone();
         let port = config.port;
+        let self_wxid = config.self_wxid.clone();
         let (ready_tx, ready_rx) =
             std::sync::mpsc::sync_channel::<Result<(SocketAddr, Arc<server::AppState>), String>>(1);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -165,7 +188,7 @@ impl HttpServer {
                         let addr = listener
                             .local_addr()
                             .map_err(|error| format!("读取监听地址失败: {error}"))?;
-                        let state = Arc::new(server::AppState::new(token, callback_urls));
+                        let state = Arc::new(server::AppState::new(token, callback_urls, self_wxid));
                         // 记录服务启动与回调配置，便于 GUI「运行日志」展示
                         state.record("服务", format!("HTTP 服务监听 http://{addr}"));
                         let urls = state.callback_urls();

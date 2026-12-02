@@ -37,6 +37,24 @@ pub(crate) fn new_event_log() -> EventLog {
 
 /// 追加一条运行时事件，时间戳为本地 HH:MM:SS（固定 UTC+8，中国无夏令时）。
 pub(crate) fn record_event(log: &EventLog, kind: &str, text: impl AsRef<str>) {
+    // 多行内容（图片/视频消息的 XML 等）压成一行，避免日志被展开：
+    // 把所有换行/回车折叠为空格，再把连续空白压成单个。
+    let raw = text.as_ref().replace("\r\n", " ").replace('\n', " ").replace('\r', " ");
+    let mut flattened = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                flattened.push(' ');
+            }
+            prev_space = true;
+        } else {
+            flattened.push(ch);
+            prev_space = false;
+        }
+    }
+    let text = flattened.trim_end();
+
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -48,7 +66,7 @@ pub(crate) fn record_event(log: &EventLog, kind: &str, text: impl AsRef<str>) {
         (secs / 60) % 60,
         secs % 60,
         kind,
-        text.as_ref()
+        text
     );
     if let Ok(mut queue) = log.lock() {
         if queue.len() >= EVENT_LOG_CAPACITY {
@@ -91,6 +109,8 @@ pub(crate) struct AppState {
     listener_id: Arc<AtomicU64>,
     next_seq: Arc<AtomicU64>,
     token: Arc<std::sync::RwLock<Option<String>>>,
+    /// 本账号自己的 wxid；注入成功后由服务层自动下发给 Hook。
+    self_wxid: Arc<std::sync::RwLock<String>>,
     /// 回调队列与地址支持运行时热更新（改配置后无需重启服务）。
     callbacks: Arc<Mutex<CallbackSet>>,
     /// 运行时事件日志：服务/回调/收发事件，供 GUI「运行日志」展示。
@@ -129,7 +149,7 @@ impl ApiError {
 }
 
 impl AppState {
-    pub(crate) fn new(token: Option<String>, callback_urls: Vec<String>) -> Self {
+    pub(crate) fn new(token: Option<String>, callback_urls: Vec<String>, self_wxid: String) -> Self {
         let events = new_event_log();
         let entries = callback_urls
             .iter()
@@ -145,12 +165,43 @@ impl AppState {
             listener_id: Arc::new(AtomicU64::new(0)),
             next_seq: Arc::new(AtomicU64::new(1)),
             token: Arc::new(std::sync::RwLock::new(token)),
+            self_wxid: Arc::new(std::sync::RwLock::new(self_wxid)),
             callbacks: Arc::new(Mutex::new(CallbackSet { entries })),
             events,
             recent_messages: Arc::new(Mutex::new(VecDeque::new())),
             connection_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             inject_lock: Mutex::new(()),
             listen_lock: Mutex::new(()),
+        }
+    }
+
+    /// 运行时更新 self_wxid（已注入时立即下发给 Hook）。
+    pub(crate) fn update_self_wxid(&self, wxid: &str) {
+        *self
+            .self_wxid
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = wxid.trim().to_string();
+        if self.is_injected() {
+            self.push_self_wxid();
+        }
+    }
+
+    /// 把当前 self_wxid 下发给 Hook（注入成功后、或热更新时调用）。
+    fn push_self_wxid(&self) {
+        let wxid = self
+            .self_wxid
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if wxid.is_empty() {
+            return;
+        }
+        if let Err(error) = wxmsg::set_self_wxid(&wxid) {
+            record_event(
+                &self.events,
+                "self_wxid",
+                format!("下发失败: {error}"),
+            );
         }
     }
 
@@ -165,6 +216,13 @@ impl AppState {
             .lock()
             .map(|queue| queue.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// 清空事件日志队列（GUI「清空视图」用）。
+    pub(crate) fn clear_events(&self) {
+        if let Ok(mut queue) = self.events.lock() {
+            queue.clear();
+        }
     }
 
     /// 运行时热更新回调地址列表（改配置后无需重启服务）。
@@ -231,6 +289,8 @@ impl AppState {
                 self.injected.store(true, Ordering::SeqCst);
                 // 新会话没有监听；顺手清掉旧会话可能遗留的 listener id。
                 self.listener_id.store(0, Ordering::SeqCst);
+                // 注入成功后自动下发 self_wxid（任何入口注入都生效，不依赖 GUI 命令）
+                self.push_self_wxid();
                 Ok(())
             }
             Err(error) if error.contains("已经注入") => Err(ApiError::conflict(error)),
@@ -295,13 +355,21 @@ impl AppState {
         let listener_id = self.listener_id.clone();
         std::thread::spawn(move || {
             while let Ok(message) = subscription.recv() {
+                // 微信消息对象里的原始时间戳（object+0x150）在 4.2.0.53 上不可靠，
+                // 实测读到的是进程启动基准值而非消息发送时间。这里统一改用「到达时刻」
+                // 作为时间戳，保证 GUI 显示的是真实时间。
+                let received_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
                 let payload = crate::MessageRecord {
                     seq: next_seq.fetch_add(1, Ordering::SeqCst),
                     msg_type: message.msg_type,
-                    timestamp: message.timestamp,
+                    timestamp: received_at,
                     msg_id: message.msg_id,
                     from: message.from,
                     content: message.content,
+                    sender: message.sender,
                 };
                 // 记录「收到」事件：类型 + 来源 + 内容摘要
                 record_event(
@@ -781,6 +849,7 @@ mod tests {
         build_router(Arc::new(AppState::new(
             token.map(str::to_string),
             Vec::new(),
+            String::new(),
         )))
     }
 
@@ -942,6 +1011,7 @@ mod tests {
             msg_id: 0,
             from: "wxid_x".to_string(),
             content: "hello".to_string(),
+            sender: "wxid_sender".to_string(),
         };
         let value = serde_json::to_value(message).expect("应能序列化");
         assert_eq!(
@@ -952,7 +1022,8 @@ mod tests {
                 "timestamp": 0,
                 "msg_id": 0,
                 "from": "wxid_x",
-                "content": "hello"
+                "content": "hello",
+                "sender": "wxid_sender"
             })
         );
     }
@@ -965,6 +1036,7 @@ mod tests {
                 "http://127.0.0.1:1/a".to_string(),
                 "http://127.0.0.1:1/b".to_string(),
             ],
+            String::new(),
         );
         assert_eq!(state.callback_count(), 2);
         assert_eq!(state.callback_urls().len(), 2);
@@ -992,7 +1064,7 @@ mod tests {
 
     #[test]
     fn update_callback_urls_rejects_invalid_url_without_changing_entries() {
-        let state = AppState::new(None, vec!["http://127.0.0.1:1/a".to_string()]);
+        let state = AppState::new(None, vec!["http://127.0.0.1:1/a".to_string()], String::new());
         let result = state.update_callback_urls(vec!["https://127.0.0.1/b".to_string()]);
         assert!(result.is_err(), "https 回调地址应被拒绝");
         assert_eq!(
@@ -1004,7 +1076,7 @@ mod tests {
 
     #[test]
     fn update_token_hot_swaps_without_restart() {
-        let state = AppState::new(Some("old".to_string()), Vec::new());
+        let state = AppState::new(Some("old".to_string()), Vec::new(), String::new());
         assert_eq!(state.token.read().unwrap().as_deref(), Some("old"));
         state.update_token(Some("new".to_string()));
         assert_eq!(state.token.read().unwrap().as_deref(), Some("new"));
